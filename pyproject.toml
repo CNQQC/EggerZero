@@ -1,19 +1,20 @@
 [build-system]
-requires = ["setuptools>=61"]
+requires = ["setuptools>=61", "pybind11>=2.12"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "eggerzero"
-version = "0.1.0"
-description = "First-principles PyTorch + Belief-Guided Imperfect-Information Search Guandan (掼蛋) AI"
+version = "0.3.0"
+description = "First-principles PyTorch + C++17 + Partner-Adaptive Imperfect-Information Search Guandan (掼蛋) AI"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
 authors = [{ name = "CNQQC" }]
-keywords = ["guandan", "reinforcement-learning", "self-play", "imperfect-information", "pytorch"]
+keywords = ["guandan", "reinforcement-learning", "self-play", "imperfect-information", "pytorch", "ad-hoc-teamwork"]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
+    "Programming Language :: C++",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
@@ -25,6 +26,7 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
+    "pybind11>=2.12",
 ]
 
 [project.urls]

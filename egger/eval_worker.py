@@ -1,8 +1,9 @@
 """Pure-CPU evaluation worker process for parallel batched EggerZero tournaments.
 
 CRITICAL: This module MUST NEVER import torch at top level. Each spawned Windows
-worker runs with single-threaded BLAS and sends compact float16/int16 neural-net
-requests over a Pipe to the main process's centralized GPU mega-batch server.
+worker runs with single-threaded BLAS, interleaves multiple concurrent games
+(both System-1 and generator-stepped System-2 IS-Search), and sends packed
+float16/int16 MULTI_REQ batches to the main process's unified GPU server.
 """
 
 from __future__ import annotations
@@ -19,7 +20,6 @@ from typing import Any
 
 import numpy as np
 
-from guandan_rlcard.baselines import get_agent_class
 from guandan_rlcard.constants import CARD_RANK_INDEX
 from guandan_rlcard.game.game import GuandanGame
 from guandan_rlcard.game.player import GuandanPlayer
@@ -32,14 +32,24 @@ from egger.encoding import (
     NUM_CARD_PLANES,
     NUM_CARDS_KIND,
     HistoryTracker,
+    analyze_hand_structure,
     card_objs_to_counts,
     cards_strs_to_counts,
+    choose_best_tribute_action,
     encode_observation,
 )
+from egger.opponents import make_external_agent
 from egger.search_core import (
     SearchConfig,
-    belief_is_search_with_backend,
+    belief_is_search_gen,
 )
+
+
+def _f32_to_bf16_i16(arr: np.ndarray) -> np.ndarray:
+    """Bit-exact IEEE round-to-nearest-even float32 -> bfloat16 stored as int16 (zero torch import)."""
+    u32 = np.ascontiguousarray(arr, dtype=np.float32).view(np.uint32)
+    u32_r = u32 + (np.uint32(0x7FFF) + ((u32 >> np.uint32(16)) & np.uint32(1)))
+    return (u32_r >> np.uint32(16)).astype(np.uint16).view(np.int16)
 
 
 def _pack_unique_hists_np(
@@ -49,13 +59,13 @@ def _pack_unique_hists_np(
     lens = np.array([int(h[0].shape[0]) for h in unique_hists], dtype=np.int32)
     max_l = int(lens.max()) if u_cnt > 0 else 0
     hd = np.zeros((u_cnt, max_l, HIST_DISC_DIM), dtype=np.int16)
-    hc = np.zeros((u_cnt, max_l, HIST_CONT_DIM), dtype=np.float16)
+    hc_f32 = np.zeros((u_cnt, max_l, HIST_CONT_DIM), dtype=np.float32)
     for i, (d_arr, c_arr) in enumerate(unique_hists):
         li = int(lens[i])
         if li > 0:
             hd[i, :li] = d_arr
-            hc[i, :li] = c_arr
-    return hd, hc, lens
+            hc_f32[i, :li] = c_arr
+    return hd, _f32_to_bf16_i16(hc_f32), lens
 
 
 def _build_back_act_features(
@@ -64,10 +74,11 @@ def _build_back_act_features(
     action_lists: list[list[Any]],
     cur_rank: int,
     game_ref: Any,
+    tracker: HistoryTracker | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     base_hand = cards_strs_to_counts(current_hand_str)
     K = len(action_lists)
-    planes = np.zeros((K, NUM_CARD_PLANES, NUM_CARDS_KIND), dtype=np.float16)
+    planes = np.zeros((K, NUM_CARD_PLANES, NUM_CARDS_KIND), dtype=np.float32)
     gf = np.zeros((K, GLOBAL_DIM), dtype=np.float32)
     wc_idx = 13 + cur_rank
 
@@ -90,7 +101,7 @@ def _build_back_act_features(
     gf[:, 40] = 1.0 if my_r >= 12 else 0.0
     gf[:, 41] = 1.0 if opp_r >= 12 else 0.0
     gf[:, 42:46] = 1.0
-    gf[:, 63] = 1.0
+    gf[:, 63] = 0.0
     gf[:, 68] = 1.0
 
     for i, a in enumerate(action_lists):
@@ -98,114 +109,103 @@ def _build_back_act_features(
         h = base_hand.copy()
         h[c_idx] = max(0.0, h[c_idx] - 1.0)
         unseen = np.maximum(0.0, 2.0 - h)
-        planes[i, 0] = (h * 0.5).astype(np.float16)
-        planes[i, 1] = (h >= 2.0).astype(np.float16)
-        planes[i, 2] = (unseen * 0.5).astype(np.float16)
-        planes[i, 3] = (unseen >= 2.0).astype(np.float16)
+        planes[i, 0] = h * 0.5
+        planes[i, 1] = h >= 2.0
+        planes[i, 2] = unseen * 0.5
+        planes[i, 3] = unseen >= 2.0
         planes[i, 9, cur_rank] = 1.0
         planes[i, 9, 13 + cur_rank] = 1.0
         planes[i, 9, 26 + cur_rank] = 1.0
         planes[i, 9, 39 + cur_rank] = 1.0
         planes[i, 10, wc_idx] = 1.0
+        if tracker is not None:
+            known_o = tracker.known_cards_for(player_id, unseen_other=unseen)
+            planes[i, 11:14] = known_o.astype(np.float32) * 0.5
+            gf[i, 93] = float(known_o[0].sum()) * 0.5
+            gf[i, 94] = float(known_o[1].sum()) * 0.5
+            gf[i, 95] = float(known_o[2].sum()) * 0.5
+        st = analyze_hand_structure(h, cur_rank)
         gf[i, 81] = h[wc_idx] * 0.5
         gf[i, 82] = unseen[wc_idx] * 0.5
         gf[i, 87] = 1.0
+        gf[i, 88] = float(st[0]) / 12.0
+        gf[i, 89] = float(st[1])
+        gf[i, 90] = float(st[6]) / 6.0
     return planes, gf
 
 
-class PipeSearchBackend:
-    """SearchInferenceBackend forwarding batched tensor requests over Pipe to GPU server."""
-
-    def __init__(self, conn: Connection, model_id: int) -> None:
-        self.conn = conn
-        self.model_id = model_id
-
-    def root_policy_and_belief(
-        self,
-        enc_root: dict[str, Any],
-        q_blend: float,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        self.conn.send(
-            (
-                "SEARCH_ROOT",
-                self.model_id,
-                enc_root["card_planes"].astype(np.float16),
-                enc_root["global_feat"],
-                enc_root["hist_disc"],
-                enc_root["hist_cont"].astype(np.float16),
-                enc_root["action_feats"].astype(np.float16),
-                float(q_blend),
-            )
+def _pack_search_yield_to_subreq(
+    model_id: int, yielded: tuple[Any, ...]
+) -> tuple[tuple[Any, ...], Any]:
+    """Convert a belief_is_search_gen yield into a compact Pipe sub-request + local metadata."""
+    op = yielded[0]
+    if op == "ROOT":
+        _, enc_root, q_blend = yielded
+        af = _f32_to_bf16_i16(enc_root["action_feats"])
+        hd = enc_root["hist_disc"]
+        hc = _f32_to_bf16_i16(enc_root["hist_cont"])
+        sub = (
+            "ROOT",
+            model_id,
+            _f32_to_bf16_i16(enc_root["card_planes"][None, ...]),
+            enc_root["global_feat"][None, ...],
+            hd[None, ...],
+            hc[None, ...],
+            np.array([hd.shape[0]], dtype=np.int32),
+            af,
+            np.array([af.shape[0]], dtype=np.int32),
+            float(q_blend),
         )
-        msg = self.conn.recv()
-        assert msg[0] == "ROOT_RES"
-        return msg[1], msg[2], msg[3]
-
-    def rollout_policy_scores(
-        self,
-        items: list[dict[str, Any]],
-        unique_hists: list[tuple[np.ndarray, np.ndarray]],
-        hist_group_idx: list[int],
-        q_blend: float,
-    ) -> tuple[np.ndarray, list[int]]:
-        cp = np.stack([x["card_planes"] for x in items]).astype(np.float16)
+        return sub, None
+    elif op == "POLICY":
+        _, items, unique_hists, hist_group_idx, q_blend = yielded
+        cp = _f32_to_bf16_i16(np.stack([x["card_planes"] for x in items]))
         gf = np.stack([x["global_feat"] for x in items])
         uhd, uhc, uhl = _pack_unique_hists_np(unique_hists)
         hg = np.asarray(hist_group_idx, dtype=np.int32)
         act_list = [x["action_feats"] for x in items]
         act_lens = [int(a.shape[0]) for a in act_list]
-        af = np.concatenate(act_list, axis=0).astype(np.float16)
+        af = _f32_to_bf16_i16(np.concatenate(act_list, axis=0))
         al_arr = np.asarray(act_lens, dtype=np.int32)
-        self.conn.send(
-            (
-                "SEARCH_POLICY",
-                self.model_id,
-                cp,
-                gf,
-                uhd,
-                uhc,
-                uhl,
-                hg,
-                af,
-                al_arr,
-                float(q_blend),
-            )
+        sub = (
+            "POLICY",
+            model_id,
+            cp,
+            gf,
+            uhd,
+            uhc,
+            uhl,
+            hg,
+            af,
+            al_arr,
+            float(q_blend),
         )
-        msg = self.conn.recv()
-        assert msg[0] == "POLICY_RES"
-        return msg[1], act_lens
-
-    def eval_oracle_leaves(
-        self,
-        items: list[dict[str, Any]],
-        unique_hists: list[tuple[np.ndarray, np.ndarray]],
-        hist_group_idx: list[int],
-    ) -> np.ndarray:
-        cp = np.stack([x["card_planes"] for x in items]).astype(np.float16)
+        return sub, act_lens
+    elif op == "LEAVES":
+        _, items, unique_hists, hist_group_idx = yielded
+        cp = _f32_to_bf16_i16(np.stack([x["card_planes"] for x in items]))
         gf = np.stack([x["global_feat"] for x in items])
-        oc = np.stack([x["oracle_cards"] for x in items]).astype(np.float16)
+        oc = _f32_to_bf16_i16(np.stack([x["oracle_cards"] for x in items]))
         uhd, uhc, uhl = _pack_unique_hists_np(unique_hists)
         hg = np.asarray(hist_group_idx, dtype=np.int32)
-        self.conn.send(
-            (
-                "SEARCH_LEAVES",
-                self.model_id,
-                cp,
-                gf,
-                oc,
-                uhd,
-                uhc,
-                uhl,
-                hg,
-            )
+        sub = (
+            "LEAVES",
+            model_id,
+            cp,
+            gf,
+            oc,
+            uhd,
+            uhc,
+            uhl,
+            hg,
         )
-        msg = self.conn.recv()
-        assert msg[0] == "LEAVES_RES"
-        return msg[1]
+        return sub, None
+    else:
+        raise ValueError(f"Unexpected search yield op: {op}")
 
 
 class _RemoteEggerPlayer(GuandanPlayer):
-    """Pure-CPU GuandanPlayer delegating neural inference to the main GPU server."""
+    """Pure-CPU GuandanPlayer participating in concurrent multi-game batched inference."""
 
     name = "EggerZero"
 
@@ -219,6 +219,9 @@ class _RemoteEggerPlayer(GuandanPlayer):
         search_cfg: SearchConfig,
         q_blend: float,
         use_q_only: bool,
+        temp: float = 0.0,
+        pass_bias: float = 0.0,
+        bomb_bias: float = 0.0,
     ) -> None:
         super().__init__(player_id, np_random)
         self.use_raw = True
@@ -228,63 +231,61 @@ class _RemoteEggerPlayer(GuandanPlayer):
         self.search_cfg = search_cfg
         self.q_blend = float(q_blend)
         self.use_q_only = bool(use_q_only)
+        self.temp = float(temp)
+        self.pass_bias = float(pass_bias)
+        self.bomb_bias = float(bomb_bias)
         self.tracker = HistoryTracker()
         self.rng = np.random.default_rng(int(np_random.randint(0, 2**31 - 1)))
         self._game_ref: Any = None
-        self._backend = PipeSearchBackend(conn, model_id) if use_search else None
+        self._prev_deal_result: list[int] | None = None
 
     def attach_game(self, game: Any) -> None:
         self._game_ref = game
 
     def on_episode_end(self, deal_summary, winner_team) -> None:
+        res = deal_summary.get("result") if isinstance(deal_summary, dict) else None
+        self._prev_deal_result = list(res) if res else None
         self.tracker.reset()
 
     def tribute_act(self, actionLists, rank):
+        cur_rank = CARD_RANK_INDEX[rank]
         if len(actionLists) == 1:
             act = actionLists[0]
         else:
-            act = sorted(actionLists, key=lambda a: a[2][0])[0]
+            act = choose_best_tribute_action(actionLists, cards_strs_to_counts(self.current_hand_str), cur_rank)
         self.execute_tribute(act)
-        cur_rank = CARD_RANK_INDEX[rank]
-        self.tracker.record_tribute(self.player_id, -1, act[2][0], cur_rank, is_back=False)
+        receiver = -1
+        if self._prev_deal_result and len(self._prev_deal_result) == 4:
+            if ((self._prev_deal_result[-1] + self._prev_deal_result[-2]) & 1) != 0:
+                receiver = int(self._prev_deal_result[0])
+        self.tracker.record_tribute(self.player_id, receiver, act[2][0], cur_rank, is_back=False)
         return act
 
     def back_act(self, actionLists, rank, tribute_result):
         cur_rank = CARD_RANK_INDEX[rank]
+        my_payer = -1
+        for payer, receiver, card_str in tribute_result:
+            self.tracker.record_tribute(int(payer), int(receiver), card_str, cur_rank, is_back=False)
+            if int(receiver) == self.player_id:
+                my_payer = int(payer)
+
         if len(actionLists) == 1:
             act = actionLists[0]
             self.execute_back(act)
-            self.tracker.record_tribute(self.player_id, -1, act[2][0], cur_rank, is_back=True)
+            self.tracker.record_tribute(self.player_id, my_payer, act[2][0], cur_rank, is_back=True)
             return act
 
         planes, gf = _build_back_act_features(
-            self.player_id, self.current_hand_str, actionLists, cur_rank, self._game_ref
+            self.player_id, self.current_hand_str, actionLists, cur_rank, self._game_ref, tracker=self.tracker
         )
-        self.conn.send(("BACK_VAL", self.model_id, planes, gf))
+        self.conn.send(("BACK_VAL", self.model_id, _f32_to_bf16_i16(planes), gf))
         msg = self.conn.recv()
         assert msg[0] == "BACK_RES"
         best_idx = int(msg[1])
         act = actionLists[best_idx]
         self.execute_back(act)
-        for payer, receiver, _ in tribute_result:
-            if receiver == self.player_id:
-                self.tracker.received_tribute[receiver] = 1.0
-                self.tracker.record_tribute(self.player_id, payer, act[2][0], cur_rank, is_back=True)
-                break
+        self.tracker.record_tribute(self.player_id, my_payer, act[2][0], cur_rank, is_back=True)
         return act
-
-    def prepare_sys1_request(self, state: dict[str, Any]) -> tuple[dict[str, Any] | None, int]:
-        """Prepare observation for System-1 batched inference; returns (enc_or_None, forced_idx)."""
-        actions = state.get("actions", [])
-        if not actions or not self.current_hand:
-            return None, -1
-        cur_rank = int(state["rank_list"][state["play_team"]])
-        self.tracker.sync_from_state(state, cur_rank)
-        if len(actions) == 1:
-            return None, 0
-        hand_cnt = card_objs_to_counts(self.current_hand)
-        enc = encode_observation(state, self.tracker, my_hand_counts=hand_cnt)
-        return enc, -2
 
     def finish_action(self, state: dict[str, Any], chosen_idx: int) -> list[Any]:
         actions = state.get("actions", [])
@@ -298,78 +299,33 @@ class _RemoteEggerPlayer(GuandanPlayer):
         self.tracker.trace_len = len(state.get("trace", [])) + 1
         return chosen_act
 
-    def step(self, state: dict[str, Any]) -> list[Any]:
-        actions = state.get("actions", [])
-        if not actions or not self.current_hand:
-            return []
-        cur_rank = int(state["rank_list"][state["play_team"]])
-        self.tracker.sync_from_state(state, cur_rank)
 
-        if len(actions) == 1:
-            chosen_idx = 0
-        elif self.use_search and self._game_ref is not None and self._backend is not None:
-            chosen_idx = belief_is_search_with_backend(
-                backend=self._backend,
-                game=self._game_ref,
-                state=state,
-                tracker=self.tracker,
-                cfg=self.search_cfg,
-                rng=self.rng,
-            )
-        else:
-            hand_cnt = card_objs_to_counts(self.current_hand)
-            enc = encode_observation(state, self.tracker, my_hand_counts=hand_cnt)
-            self.conn.send(
-                (
-                    "SYS1_BATCH",
-                    self.model_id,
-                    enc["card_planes"][None, ...].astype(np.float16),
-                    enc["global_feat"][None, ...],
-                    enc["hist_disc"][None, ...],
-                    enc["hist_cont"][None, ...].astype(np.float16),
-                    np.array([enc["hist_disc"].shape[0]], dtype=np.int32),
-                    enc["action_feats"].astype(np.float16),
-                    np.array([len(actions)], dtype=np.int32),
-                    self.q_blend,
-                    self.use_q_only,
-                )
-            )
-            msg = self.conn.recv()
-            assert msg[0] == "SYS1_RES"
-            chosen_idx = int(msg[1][0])
-
-        return self.finish_action(state, chosen_idx)
-
-
-def _build_worker_side(
-    side_cfg: dict[str, Any],
-    seats: tuple[int, int],
+def _build_worker_seat(
+    seat_cfg: dict[str, Any],
+    seat: int,
     seed: int,
     conn: Connection,
     search_cfg: SearchConfig,
     cls_cache: dict[str, Any],
-) -> dict[int, Any]:
-    out: dict[int, Any] = {}
-    is_egger = side_cfg["is_egger"]
-    for seat in seats:
-        s = seed + seat * 101
-        if is_egger:
-            out[seat] = _RemoteEggerPlayer(
-                player_id=seat,
-                np_random=np.random.RandomState(s),
-                conn=conn,
-                model_id=side_cfg["model_id"],
-                use_search=side_cfg["use_search"],
-                search_cfg=search_cfg,
-                q_blend=side_cfg["q_blend"],
-                use_q_only=side_cfg["use_q_only"],
-            )
-        else:
-            spec = side_cfg["spec"]
-            if spec not in cls_cache:
-                cls_cache[spec] = get_agent_class(spec)
-            out[seat] = cls_cache[spec](seat, np.random.RandomState(s))
-    return out
+) -> Any:
+    s = seed + seat * 101
+    if seat_cfg["is_egger"]:
+        return _RemoteEggerPlayer(
+            player_id=seat,
+            np_random=np.random.RandomState(s),
+            conn=conn,
+            model_id=seat_cfg["model_id"],
+            use_search=seat_cfg["use_search"],
+            search_cfg=search_cfg,
+            q_blend=seat_cfg["q_blend"],
+            use_q_only=seat_cfg["use_q_only"],
+            temp=seat_cfg.get("temp", 0.0),
+            pass_bias=seat_cfg.get("pass_bias", 0.0),
+            bomb_bias=seat_cfg.get("bomb_bias", 0.0),
+        )
+    return make_external_agent(
+        seat_cfg["spec"], seat, np.random.RandomState(s), cls_cache=cls_cache, device="cpu"
+    )
 
 
 def _init_game_instance(
@@ -379,6 +335,8 @@ def _init_game_instance(
     conn: Connection,
     search_cfg: SearchConfig,
     cls_cache: dict[str, Any],
+    side_a2_cfg: dict[str, Any] | None = None,
+    side_b2_cfg: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     game_idx, seed, swap = job
     seats_a = (1, 3) if swap else (0, 2)
@@ -386,9 +344,16 @@ def _init_game_instance(
     team_a = 1 if swap else 0
     team_b = 0 if swap else 1
 
-    side_a = _build_worker_side(side_a_cfg, seats_a, seed, conn, search_cfg, cls_cache)
-    side_b = _build_worker_side(side_b_cfg, seats_b, seed + 5000, conn, search_cfg, cls_cache)
-    players = [side_a[i] if i in side_a else side_b[i] for i in range(4)]
+    cfg_a2 = side_a2_cfg if side_a2_cfg is not None else side_a_cfg
+    cfg_b2 = side_b2_cfg if side_b2_cfg is not None else side_b_cfg
+
+    seat_map = {
+        seats_a[0]: _build_worker_seat(side_a_cfg, seats_a[0], seed, conn, search_cfg, cls_cache),
+        seats_a[1]: _build_worker_seat(cfg_a2, seats_a[1], seed, conn, search_cfg, cls_cache),
+        seats_b[0]: _build_worker_seat(side_b_cfg, seats_b[0], seed + 5000, conn, search_cfg, cls_cache),
+        seats_b[1]: _build_worker_seat(cfg_b2, seats_b[1], seed + 5000, conn, search_cfg, cls_cache),
+    }
+    players = [seat_map[i] for i in range(4)]
 
     game = GuandanGame()
     game.perfect_info = False
@@ -400,8 +365,6 @@ def _init_game_instance(
 
     return {
         "game_idx": game_idx,
-        "seed": seed,
-        "swap": swap,
         "seats_a": seats_a,
         "team_a": team_a,
         "team_b": team_b,
@@ -409,6 +372,8 @@ def _init_game_instance(
         "game": game,
         "state": state,
         "pid": pid,
+        "search_gen": None,
+        "search_meta": None,
         "time_a": 0.0,
         "time_b": 0.0,
         "dec_a": 0,
@@ -434,32 +399,146 @@ def _pack_game_result(inst: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _run_search_worker_loop(
-    conn: Connection,
-    side_a_cfg: dict[str, Any],
-    side_b_cfg: dict[str, Any],
-    search_cfg: SearchConfig,
-    cls_cache: dict[str, Any],
-) -> None:
-    """Dynamic work-stealing loop for matchups containing System-2 search."""
-    conn.send(("READY",))
-    while True:
-        msg = conn.recv()
-        if msg[0] == "STOP":
-            break
-        assert msg[0] == "JOB"
-        inst = _init_game_instance(msg[1], side_a_cfg, side_b_cfg, conn, search_cfg, cls_cache)
-        game = inst["game"]
-        players = inst["players"]
-        seats_a = inst["seats_a"]
-        state = inst["state"]
-        pid = inst["pid"]
+def _advance_game_to_yield(
+    inst: dict[str, Any],
+    pending_resp: Any,
+) -> tuple[str, Any, Any, float]:
+    """Advance one game until it either finishes ('DONE') or yields a GPU sub-request ('REQ').
 
-        while not game.is_over():
-            has_act = bool(state.get("actions"))
-            ts = time.perf_counter()
-            act = players[pid].step(state)
-            dt = time.perf_counter() - ts
+    Returns (status, sub_req_or_None, local_meta, cpu_dt_for_active_side).
+    """
+    game = inst["game"]
+    players = inst["players"]
+    seats_a = inst["seats_a"]
+
+    # First resume an in-flight System-2 search generator if one is active
+    if inst["search_gen"] is not None:
+        gen = inst["search_gen"]
+        pid = inst["pid"]
+        p = players[pid]
+        t0 = time.perf_counter()
+        try:
+            yielded = gen.send(pending_resp)
+            dt = time.perf_counter() - t0
+            if pid in seats_a:
+                inst["time_a"] += dt
+            else:
+                inst["time_b"] += dt
+            sub, lmeta = _pack_search_yield_to_subreq(p.model_id, yielded)
+            inst["search_meta"] = lmeta
+            return "REQ", sub, "SEARCH", dt
+        except StopIteration as stop:
+            chosen_idx = int(stop.value)
+            inst["search_gen"] = None
+            inst["search_meta"] = None
+            act = p.finish_action(inst["state"], chosen_idx)
+            dt = time.perf_counter() - t0
+            if pid in seats_a:
+                inst["time_a"] += dt
+                inst["dec_a"] += 1
+            else:
+                inst["time_b"] += dt
+                inst["dec_b"] += 1
+            inst["state"], inst["pid"] = game.step(act)
+    elif pending_resp is not None:
+        # Finish a pending System-1 decision
+        pid = inst["pid"]
+        p = players[pid]
+        t0 = time.perf_counter()
+        act = p.finish_action(inst["state"], int(pending_resp))
+        dt = time.perf_counter() - t0
+        if pid in seats_a:
+            inst["time_a"] += dt
+            inst["dec_a"] += 1
+        else:
+            inst["time_b"] += dt
+            inst["dec_b"] += 1
+        inst["state"], inst["pid"] = game.step(act)
+
+    # Now advance game steps until game over or next multi-action Egger turn
+    while not game.is_over():
+        pid = inst["pid"]
+        state = inst["state"]
+        p = players[pid]
+        actions = state.get("actions", [])
+        has_act = bool(actions)
+
+        if isinstance(p, _RemoteEggerPlayer):
+            if not actions or not p.current_hand:
+                inst["state"], inst["pid"] = game.step([])
+                continue
+            t0 = time.perf_counter()
+            cur_rank = int(state["rank_list"][state["play_team"]])
+            p.tracker.sync_from_state(state, cur_rank)
+            p.tracker.apply_prev_deal_public_info(p._prev_deal_result, state, pid)
+            if len(actions) == 1:
+                act = p.finish_action(state, 0)
+                dt = time.perf_counter() - t0
+                if pid in seats_a:
+                    inst["time_a"] += dt
+                    inst["dec_a"] += 1
+                else:
+                    inst["time_b"] += dt
+                    inst["dec_b"] += 1
+                inst["state"], inst["pid"] = game.step(act)
+                continue
+
+            if p.use_search and p._game_ref is not None:
+                gen = belief_is_search_gen(p._game_ref, state, p.tracker, p.search_cfg, p.rng)
+                try:
+                    yielded = next(gen)
+                    dt = time.perf_counter() - t0
+                    if pid in seats_a:
+                        inst["time_a"] += dt
+                    else:
+                        inst["time_b"] += dt
+                    inst["search_gen"] = gen
+                    sub, lmeta = _pack_search_yield_to_subreq(p.model_id, yielded)
+                    inst["search_meta"] = lmeta
+                    return "REQ", sub, "SEARCH", dt
+                except StopIteration as stop:
+                    act = p.finish_action(state, int(stop.value))
+                    dt = time.perf_counter() - t0
+                    if pid in seats_a:
+                        inst["time_a"] += dt
+                        inst["dec_a"] += 1
+                    else:
+                        inst["time_b"] += dt
+                        inst["dec_b"] += 1
+                    inst["state"], inst["pid"] = game.step(act)
+                    continue
+            else:
+                hand_cnt = card_objs_to_counts(p.current_hand)
+                enc = encode_observation(state, p.tracker, my_hand_counts=hand_cnt)
+                af = _f32_to_bf16_i16(enc["action_feats"])
+                hd = enc["hist_disc"]
+                hc = _f32_to_bf16_i16(enc["hist_cont"])
+                sub = (
+                    "SYS1",
+                    p.model_id,
+                    _f32_to_bf16_i16(enc["card_planes"][None, ...]),
+                    enc["global_feat"][None, ...],
+                    hd[None, ...],
+                    hc[None, ...],
+                    np.array([hd.shape[0]], dtype=np.int32),
+                    af,
+                    np.array([af.shape[0]], dtype=np.int32),
+                    p.q_blend,
+                    p.use_q_only,
+                    p.temp,
+                    p.pass_bias,
+                    p.bomb_bias,
+                )
+                dt = time.perf_counter() - t0
+                if pid in seats_a:
+                    inst["time_a"] += dt
+                else:
+                    inst["time_b"] += dt
+                return "REQ", sub, "SYS1", dt
+        else:
+            t0 = time.perf_counter()
+            act = p.step(state)
+            dt = time.perf_counter() - t0
             if pid in seats_a:
                 inst["time_a"] += dt
                 if has_act:
@@ -468,147 +547,9 @@ def _run_search_worker_loop(
                 inst["time_b"] += dt
                 if has_act:
                     inst["dec_b"] += 1
-            state, pid = game.step(act)
+            inst["state"], inst["pid"] = game.step(act)
 
-        conn.send(("GAME_DONE", _pack_game_result(inst)))
-
-
-def _run_sys1_ring_worker_loop(
-    conn: Connection,
-    side_a_cfg: dict[str, Any],
-    side_b_cfg: dict[str, Any],
-    search_cfg: SearchConfig,
-    jobs: list[tuple[int, int, bool]],
-    ring_cap: int,
-    cls_cache: dict[str, Any],
-) -> None:
-    """Concurrent multi-game ring loop for System-1 matchups (batches all ready games on GPU)."""
-    job_iter = iter(jobs)
-    active: list[dict[str, Any]] = []
-
-    def _refill() -> None:
-        while len(active) < ring_cap:
-            try:
-                job = next(job_iter)
-            except StopIteration:
-                break
-            active.append(
-                _init_game_instance(job, side_a_cfg, side_b_cfg, conn, search_cfg, cls_cache)
-            )
-
-    _refill()
-
-    while active:
-        # Advance every active game until it either finishes or waits on a multi-action Egger step
-        pending_by_key: dict[tuple[int, float, bool], list[tuple[dict[str, Any], dict[str, Any], float]]] = {}
-        still_active: list[dict[str, Any]] = []
-
-        for inst in active:
-            game = inst["game"]
-            players = inst["players"]
-            seats_a = inst["seats_a"]
-
-            while not game.is_over():
-                pid = inst["pid"]
-                state = inst["state"]
-                p = players[pid]
-                has_act = bool(state.get("actions"))
-
-                if isinstance(p, _RemoteEggerPlayer):
-                    t_enc = time.perf_counter()
-                    enc, forced_idx = p.prepare_sys1_request(state)
-                    dt_enc = time.perf_counter() - t_enc
-                    if enc is None:
-                        act = p.finish_action(state, forced_idx) if forced_idx >= 0 else []
-                        if pid in seats_a:
-                            inst["time_a"] += dt_enc
-                            if has_act:
-                                inst["dec_a"] += 1
-                        else:
-                            inst["time_b"] += dt_enc
-                            if has_act:
-                                inst["dec_b"] += 1
-                        inst["state"], inst["pid"] = game.step(act)
-                        continue
-                    # Needs batched GPU inference
-                    key = (p.model_id, p.q_blend, p.use_q_only)
-                    pending_by_key.setdefault(key, []).append((inst, enc, dt_enc))
-                    break
-                else:
-                    ts = time.perf_counter()
-                    act = p.step(state)
-                    dt = time.perf_counter() - ts
-                    if pid in seats_a:
-                        inst["time_a"] += dt
-                        if has_act:
-                            inst["dec_a"] += 1
-                    else:
-                        inst["time_b"] += dt
-                        if has_act:
-                            inst["dec_b"] += 1
-                    inst["state"], inst["pid"] = game.step(act)
-
-            if game.is_over():
-                conn.send(("GAME_DONE", _pack_game_result(inst)))
-            else:
-                still_active.append(inst)
-
-        active = still_active
-        _refill()
-
-        # Dispatch one batched GPU request per (model_id, q_blend, use_q_only)
-        for (model_id, q_blend, use_q_only), group in pending_by_key.items():
-            B = len(group)
-            cp = np.stack([g[1]["card_planes"] for g in group]).astype(np.float16)
-            gf = np.stack([g[1]["global_feat"] for g in group])
-            lens = np.array([int(g[1]["hist_disc"].shape[0]) for g in group], dtype=np.int32)
-            max_l = int(lens.max()) if B > 0 else 0
-            hd = np.zeros((B, max_l, HIST_DISC_DIM), dtype=np.int16)
-            hc = np.zeros((B, max_l, HIST_CONT_DIM), dtype=np.float16)
-            for i, (_, enc, _) in enumerate(group):
-                li = int(lens[i])
-                if li > 0:
-                    hd[i, :li] = enc["hist_disc"]
-                    hc[i, :li] = enc["hist_cont"]
-            act_list = [g[1]["action_feats"] for g in group]
-            act_lens = np.array([int(a.shape[0]) for a in act_list], dtype=np.int32)
-            af = np.concatenate(act_list, axis=0).astype(np.float16)
-
-            t_gpu = time.perf_counter()
-            conn.send(
-                (
-                    "SYS1_BATCH",
-                    model_id,
-                    cp,
-                    gf,
-                    hd,
-                    hc,
-                    lens,
-                    af,
-                    act_lens,
-                    q_blend,
-                    use_q_only,
-                )
-            )
-            msg = conn.recv()
-            dt_gpu_each = (time.perf_counter() - t_gpu) / max(1, B)
-            assert msg[0] == "SYS1_RES"
-            chosen_arr = msg[1]
-
-            for (inst, _, dt_enc), c_idx in zip(group, chosen_arr):
-                pid = inst["pid"]
-                state = inst["state"]
-                p = inst["players"][pid]
-                act = p.finish_action(state, int(c_idx))
-                if pid in inst["seats_a"]:
-                    inst["time_a"] += dt_enc + dt_gpu_each
-                    inst["dec_a"] += 1
-                else:
-                    inst["time_b"] += dt_enc + dt_gpu_each
-                    inst["dec_b"] += 1
-                inst["state"], inst["pid"] = inst["game"].step(act)
-
-    conn.send(("WORKER_EXIT",))
+    return "DONE", None, None, 0.0
 
 
 def eval_worker_main(
@@ -616,19 +557,116 @@ def eval_worker_main(
     side_a_cfg: dict[str, Any],
     side_b_cfg: dict[str, Any],
     search_cfg: SearchConfig,
-    mode: str,
-    assigned_jobs: list[tuple[int, int, bool]],
-    ring_cap: int = 16,
+    ring_cap: int = 2,
+    side_a2_cfg: dict[str, Any] | None = None,
+    side_b2_cfg: dict[str, Any] | None = None,
 ) -> None:
-    """Entry point executed inside a spawned CPU evaluation worker process."""
+    """Unified multi-game concurrent worker supporting System-1, System-2, and work stealing."""
     cls_cache: dict[str, Any] = {}
     try:
-        if mode == "search":
-            _run_search_worker_loop(conn, side_a_cfg, side_b_cfg, search_cfg, cls_cache)
-        else:
-            _run_sys1_ring_worker_loop(
-                conn, side_a_cfg, side_b_cfg, search_cfg, assigned_jobs, ring_cap, cls_cache
+        # Request initial batch of up to `ring_cap` jobs from main process
+        conn.send(("NEED_JOBS", int(ring_cap)))
+        init_msg = conn.recv()
+        if init_msg[0] == "STOP":
+            return
+        assert init_msg[0] == "JOBS"
+        active: list[dict[str, Any]] = [
+            _init_game_instance(
+                job, side_a_cfg, side_b_cfg, conn, search_cfg, cls_cache, side_a2_cfg, side_b2_cfg
             )
+            for job in init_msg[1]
+        ]
+        pending_resps: list[Any] = [None] * len(active)
+        no_more_jobs = len(active) < ring_cap
+
+        while active:
+            sub_reqs: list[tuple[Any, ...]] = []
+            waiting_insts: list[dict[str, Any]] = []
+            waiting_modes: list[str] = []
+            waiting_weights: list[int] = []
+
+            idx = 0
+            while idx < len(active):
+                inst = active[idx]
+                resp = pending_resps[idx]
+                status, sub, mode_tag, _ = _advance_game_to_yield(inst, resp)
+                if status == "DONE":
+                    conn.send(("GAME_DONE_REQ", _pack_game_result(inst)))
+                    reply = conn.recv()
+                    if reply[0] == "JOB":
+                        active[idx] = _init_game_instance(
+                            reply[1],
+                            side_a_cfg,
+                            side_b_cfg,
+                            conn,
+                            search_cfg,
+                            cls_cache,
+                            side_a2_cfg,
+                            side_b2_cfg,
+                        )
+                        pending_resps[idx] = None
+                        continue
+                    elif reply[0] == "NO_JOB":
+                        no_more_jobs = True
+                        active.pop(idx)
+                        pending_resps.pop(idx)
+                        continue
+                    else:
+                        return
+                else:
+                    sub_reqs.append(sub)
+                    waiting_insts.append(inst)
+                    waiting_modes.append(mode_tag)
+                    # Weight GPU latency attribution by batch size B of this sub-request
+                    waiting_weights.append(int(sub[2].shape[0]))
+                    idx += 1
+
+            if not sub_reqs:
+                break
+
+            t_gpu = time.perf_counter()
+            conn.send(("MULTI_REQ", sub_reqs))
+            msg = conn.recv()
+            dt_gpu = time.perf_counter() - t_gpu
+            if msg[0] == "STOP":
+                break
+            assert msg[0] == "MULTI_RES"
+            res_list = msg[1]
+
+            tot_w = max(1, sum(waiting_weights))
+            next_resps: list[Any] = []
+            for inst, mode_tag, w, raw_res in zip(
+                waiting_insts, waiting_modes, waiting_weights, res_list
+            ):
+                share = dt_gpu * (w / tot_w)
+                if inst["pid"] in inst["seats_a"]:
+                    inst["time_a"] += share
+                else:
+                    inst["time_b"] += share
+                if mode_tag == "SEARCH":
+                    r_kind = raw_res[0]
+                    if r_kind == "ROOT_RES":
+                        if len(raw_res) >= 5:
+                            next_resps.append((raw_res[1], raw_res[2], raw_res[3], raw_res[4]))
+                        else:
+                            next_resps.append((raw_res[1], raw_res[2], raw_res[3]))
+                    elif r_kind == "POLICY_RES":
+                        next_resps.append((raw_res[1], inst["search_meta"]))
+                    elif r_kind == "LEAVES_RES":
+                        next_resps.append(raw_res[1])
+                    else:
+                        raise ValueError(f"Unknown search res kind: {r_kind}")
+                else:
+                    # SYS1_RES
+                    next_resps.append(raw_res[1])
+
+            active = waiting_insts
+            pending_resps = next_resps
+
+            # If a worker slot freed earlier and jobs remain? Already refilled on GAME_DONE_REQ!
+            _ = no_more_jobs
+
+        conn.send(("WORKER_EXIT",))
     except (EOFError, BrokenPipeError, OSError):
         pass
     finally:

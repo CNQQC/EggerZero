@@ -5,7 +5,7 @@ Rao-Blackwellized On-Policy Oracle Critic + 54-Card Exact Belief + Next-Ply Worl
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn as nn
@@ -41,6 +41,9 @@ class ModelConfig:
     pol_ff: int = 384
     oracle_channels: int = 64
     max_hist_len: int = MAX_HIST_LEN
+    num_card_planes: int = NUM_CARD_PLANES
+    global_dim: int = GLOBAL_DIM
+    act_dim: int = ACT_DIM
 
     @classmethod
     def small(cls) -> ModelConfig:
@@ -296,10 +299,10 @@ class EggerZeroNet(nn.Module):
             persistent=False,
         )
 
-        self.card_encoder = CardPlaneEncoder(NUM_CARD_PLANES, c.card_channels, c.card_blocks, c.d_model)
+        self.card_encoder = CardPlaneEncoder(c.num_card_planes, c.card_channels, c.card_blocks, c.d_model)
         self.history_encoder = HistoryEncoder(c)
         self.global_mlp = nn.Sequential(
-            nn.Linear(GLOBAL_DIM, 128),
+            nn.Linear(c.global_dim, 128),
             nn.SiLU(),
             nn.Linear(128, 128),
         )
@@ -314,7 +317,7 @@ class EggerZeroNet(nn.Module):
         self.pol_state_val = nn.Linear(c.state_dim, c.pol_hidden)
         self.pol_state_gate = nn.Linear(c.state_dim, c.pol_hidden)
         self.pol_act_mlp = nn.Sequential(
-            nn.Linear(ACT_DIM, c.pol_hidden),
+            nn.Linear(c.act_dim, c.pol_hidden),
             nn.SiLU(),
             nn.Linear(c.pol_hidden, c.pol_hidden),
         )
@@ -336,9 +339,9 @@ class EggerZeroNet(nn.Module):
 
         # 3. Rao-Blackwellized On-Policy Oracle Critic (strictly detached from local trunk)
         self.oracle_card_encoder = CardPlaneEncoder(
-            NUM_CARD_PLANES + 3, c.oracle_channels, 2, c.d_model
+            c.num_card_planes + 3, c.oracle_channels, 2, c.d_model
         )
-        oracle_in = c.d_model + c.state_dim + GLOBAL_DIM
+        oracle_in = c.d_model + c.state_dim + c.global_dim
         self.v_oracle_trunk = nn.Sequential(
             nn.Linear(oracle_in, c.state_dim),
             SwiGLUResBlock(c.state_dim, c.state_dim * 2),
@@ -369,8 +372,9 @@ class EggerZeroNet(nn.Module):
         self.ntp_rank = nn.Linear(c.d_model, 16)
         self.ntp_ncards = nn.Linear(c.d_model, 11)
         self._bf16_weights: bool = False
+        self._cg_cache: Optional[_CudaGraphInferenceCache] = None
 
-    def to_inference_bf16(self) -> EggerZeroNet:
+    def to_inference_bf16(self, use_cuda_graphs: bool = True) -> EggerZeroNet:
         """Convert weights and RoPE caches to pure BF16 for fast CUDA inference (keeps outcome_values FP32)."""
         self.eval()
         for p in self.parameters():
@@ -378,6 +382,11 @@ class EggerZeroNet(nn.Module):
         self.to(dtype=torch.bfloat16)
         self.outcome_values = self.outcome_values.float()
         self._bf16_weights = True
+        dev = next(self.parameters()).device
+        if use_cuda_graphs and dev.type == "cuda":
+            self._cg_cache = _CudaGraphInferenceCache(self, dev)
+        else:
+            self._cg_cache = None
         return self
 
     def encode_local_state(
@@ -389,6 +398,16 @@ class EggerZeroNet(nn.Module):
         hist_len: torch.Tensor,
         hist_group_idx: Optional[torch.Tensor] = None,
     ) -> dict[str, torch.Tensor]:
+        if (
+            self._cg_cache is not None
+            and not self.training
+            and not torch.is_grad_enabled()
+            and card_planes.is_cuda
+            and card_planes.dtype == torch.bfloat16
+        ):
+            return self._cg_cache.encode_local_state(
+                card_planes, global_feat, hist_disc, hist_cont, hist_len, hist_group_idx
+            )
         per_card_ctx, card_summary = self.card_encoder(card_planes)
         hist_ctx, hist_seq = self.history_encoder(hist_disc, hist_cont, hist_len)
         if hist_group_idx is not None:
@@ -466,6 +485,14 @@ class EggerZeroNet(nn.Module):
         oracle_cards: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Rao-Blackwellized On-Policy Oracle Critic. Strictly detaches state_ctx."""
+        if (
+            self._cg_cache is not None
+            and not self.training
+            and not torch.is_grad_enabled()
+            and card_planes.is_cuda
+            and card_planes.dtype == torch.bfloat16
+        ):
+            return self._cg_cache.evaluate_oracle(card_planes, global_feat, state_ctx, oracle_cards)
         x_oracle = torch.cat([card_planes, oracle_cards], dim=1)
         _, oracle_card_summary = self.oracle_card_encoder(x_oracle)
         oracle_in = torch.cat([oracle_card_summary, state_ctx.detach(), global_feat], dim=-1)
@@ -501,6 +528,47 @@ class EggerZeroNet(nn.Module):
             return self.ntp_combo(empty), self.ntp_rank(empty), self.ntp_ncards(empty)
         h = hist_seq[:, :-1, :]
         return self.ntp_combo(h), self.ntp_rank(h), self.ntp_ncards(h)
+
+    @torch.inference_mode()
+    def compute_partner_ntp_nll(
+        self,
+        hist_disc: torch.Tensor,
+        hist_cont: torch.Tensor,
+        hist_len: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute mean NTP negative log-likelihood on partner (rel==2) past play tokens.
+
+        Returns (mean_nll [B] float32, token_count [B] int64). Used at search root for
+        online zero-shot detection of ad-hoc / non-self-clone partners.
+        """
+        B, L, _ = hist_disc.shape
+        dev = hist_disc.device
+        if L == 0:
+            return (
+                torch.zeros((B,), dtype=torch.float32, device=dev),
+                torch.zeros((B,), dtype=torch.long, device=dev),
+            )
+        _, hist_seq = self.history_encoder(hist_disc, hist_cont, hist_len)
+        ntp_c, ntp_r, ntp_n = self.predict_ntp(hist_seq)
+        hd = hist_disc.long()
+        valid = torch.arange(L, device=dev).unsqueeze(0) < hist_len.unsqueeze(1)
+        pmask = valid & (hd[:, :, 0] == 2) & (hd[:, :, 1] < 10)
+        cnt = pmask.sum(dim=1)
+        if not pmask.any():
+            return torch.zeros((B,), dtype=torch.float32, device=dev), cnt
+        ce_c = F.cross_entropy(
+            ntp_c.float().reshape(-1, ntp_c.size(-1)), hd[:, :, 1].reshape(-1), reduction="none"
+        ).view(B, L)
+        ce_r = F.cross_entropy(
+            ntp_r.float().reshape(-1, ntp_r.size(-1)), hd[:, :, 2].reshape(-1), reduction="none"
+        ).view(B, L)
+        ce_n = F.cross_entropy(
+            ntp_n.float().reshape(-1, ntp_n.size(-1)), hd[:, :, 3].reshape(-1), reduction="none"
+        ).view(B, L)
+        tok_nll = (ce_c + ce_r + ce_n) * (1.0 / 3.0)
+        sum_nll = (tok_nll * pmask.float()).sum(dim=1)
+        mean_nll = sum_nll / cnt.clamp_min(1).float()
+        return mean_nll, cnt
 
     def forward_act(
         self,
@@ -553,6 +621,203 @@ class EggerZeroNet(nn.Module):
         return out
 
 
+class _CudaGraphInferenceCache:
+    """Bucketed CUDA Graph cache for static-shape BF16 inference modules.
+
+    Decouples HistoryEncoder (keyed by (U_bucket, L_bucket)), CardPlane+Fuse
+    (keyed by B_bucket), and OracleCritic (keyed by B_bucket) to avoid shape
+    combinatorial explosion while eliminating Windows WDDM kernel-launch overhead.
+    """
+
+    _U_BUCKETS = (1, 4, 8, 16, 32, 64, 128, 256, 512)
+    _L_BUCKETS = (0, 16, 32, 64, 96, 128)
+    _B_BUCKETS = (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024)
+
+    def __init__(self, model: EggerZeroNet, device: torch.device) -> None:
+        self.model = model
+        self.device = device
+        self._hist_graphs: dict[tuple[int, int], tuple[Any, ...]] = {}
+        self._fuse_graphs: dict[int, tuple[Any, ...]] = {}
+        self._oracle_graphs: dict[int, tuple[Any, ...]] = {}
+
+    @staticmethod
+    def _next_bucket(val: int, buckets: tuple[int, ...]) -> int:
+        for b in buckets:
+            if val <= b:
+                return b
+        return -1
+
+    def _run_history(
+        self, hd: torch.Tensor, hc: torch.Tensor, hl: torch.Tensor
+    ) -> torch.Tensor:
+        U, L, _ = hd.shape
+        ub = self._next_bucket(U, self._U_BUCKETS)
+        lb = self._next_bucket(L, self._L_BUCKETS)
+        if ub < 0 or lb < 0:
+            hist_ctx, _ = self.model.history_encoder(hd, hc, hl)
+            return hist_ctx
+
+        key = (ub, lb)
+        entry = self._hist_graphs.get(key)
+        if entry is None:
+            dev = self.device
+            hd_buf = torch.zeros((ub, lb, 7), dtype=torch.int16, device=dev)
+            hc_buf = torch.zeros((ub, lb, HIST_CONT_DIM), dtype=torch.bfloat16, device=dev)
+            hl_buf = torch.zeros((ub,), dtype=torch.long, device=dev)
+            s = torch.cuda.Stream(device=dev)
+            s.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(s), torch.inference_mode():
+                for _ in range(3):
+                    _ = self.model.history_encoder(hd_buf, hc_buf, hl_buf)
+            torch.cuda.current_stream(dev).wait_stream(s)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g), torch.inference_mode():
+                hctx_buf, _ = self.model.history_encoder(hd_buf, hc_buf, hl_buf)
+            entry = (g, hd_buf, hc_buf, hl_buf, hctx_buf)
+            self._hist_graphs[key] = entry
+
+        g, hd_buf, hc_buf, hl_buf, hctx_buf = entry
+        if lb > 0:
+            if U < ub or L < lb:
+                hd_buf.zero_()
+                hc_buf.zero_()
+            if L > 0:
+                hd_buf[:U, :L].copy_(hd, non_blocking=True)
+                hc_buf[:U, :L].copy_(hc, non_blocking=True)
+        if U < ub:
+            hl_buf.zero_()
+        hl_buf[:U].copy_(hl, non_blocking=True)
+        g.replay()
+        return hctx_buf[:U]
+
+    def _run_card_and_fuse(
+        self, cp: torch.Tensor, gf: torch.Tensor, hist_ctx: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B = cp.size(0)
+        bb = self._next_bucket(B, self._B_BUCKETS)
+        if bb < 0:
+            per_card_ctx, card_summary = self.model.card_encoder(cp)
+            g_emb = F.silu(self.model.global_mlp(gf))
+            state_ctx = self.model.state_fuse(torch.cat([card_summary, hist_ctx, g_emb], dim=-1))
+            return state_ctx, per_card_ctx
+
+        entry = self._fuse_graphs.get(bb)
+        if entry is None:
+            dev = self.device
+            d_m = self.model.cfg.d_model
+            n_cp = self.model.cfg.num_card_planes
+            g_dim = self.model.cfg.global_dim
+            cp_buf = torch.zeros((bb, n_cp, NUM_CARDS_KIND), dtype=torch.bfloat16, device=dev)
+            gf_buf = torch.zeros((bb, g_dim), dtype=torch.bfloat16, device=dev)
+            hctx_buf = torch.zeros((bb, d_m), dtype=torch.bfloat16, device=dev)
+
+            def _fn() -> tuple[torch.Tensor, torch.Tensor]:
+                pcc, cs = self.model.card_encoder(cp_buf)
+                ge = F.silu(self.model.global_mlp(gf_buf))
+                sctx = self.model.state_fuse(torch.cat([cs, hctx_buf, ge], dim=-1))
+                return sctx, pcc
+
+            s = torch.cuda.Stream(device=dev)
+            s.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(s), torch.inference_mode():
+                for _ in range(3):
+                    _fn()
+            torch.cuda.current_stream(dev).wait_stream(s)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g), torch.inference_mode():
+                sctx_buf, pcc_buf = _fn()
+            entry = (g, cp_buf, gf_buf, hctx_buf, sctx_buf, pcc_buf)
+            self._fuse_graphs[bb] = entry
+
+        g, cp_buf, gf_buf, hctx_buf, sctx_buf, pcc_buf = entry
+        cp_buf[:B].copy_(cp, non_blocking=True)
+        gf_buf[:B].copy_(gf, non_blocking=True)
+        hctx_buf[:B].copy_(hist_ctx, non_blocking=True)
+        g.replay()
+        return sctx_buf[:B].clone(), pcc_buf[:B].clone()
+
+    def encode_local_state(
+        self,
+        card_planes: torch.Tensor,
+        global_feat: torch.Tensor,
+        hist_disc: torch.Tensor,
+        hist_cont: torch.Tensor,
+        hist_len: torch.Tensor,
+        hist_group_idx: Optional[torch.Tensor] = None,
+    ) -> dict[str, torch.Tensor]:
+        hist_ctx = self._run_history(hist_disc, hist_cont, hist_len)
+        if hist_group_idx is not None:
+            hist_ctx = hist_ctx[hist_group_idx]
+        state_ctx, per_card_ctx = self._run_card_and_fuse(card_planes, global_feat, hist_ctx)
+        return {
+            "state_ctx": state_ctx,
+            "per_card_ctx": per_card_ctx,
+            "hist_seq": hist_ctx.unsqueeze(1),
+        }
+
+    def evaluate_oracle(
+        self,
+        card_planes: torch.Tensor,
+        global_feat: torch.Tensor,
+        state_ctx: torch.Tensor,
+        oracle_cards: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        B = card_planes.size(0)
+        bb = self._next_bucket(B, self._B_BUCKETS)
+        if bb < 0:
+            x_oracle = torch.cat([card_planes, oracle_cards], dim=1)
+            _, oracle_card_summary = self.model.oracle_card_encoder(x_oracle)
+            oracle_in = torch.cat([oracle_card_summary, state_ctx.detach(), global_feat], dim=-1)
+            h = self.model.v_oracle_trunk(oracle_in)
+            logits = self.model.v_oracle_dist(h)
+            match_logit = self.model.v_oracle_match(h).squeeze(-1)
+            probs = F.softmax(logits.float(), dim=-1)
+            expected = (probs * self.model.outcome_values).sum(dim=-1)
+            return logits, expected, match_logit
+
+        entry = self._oracle_graphs.get(bb)
+        if entry is None:
+            dev = self.device
+            s_dim = self.model.cfg.state_dim
+            n_cp = self.model.cfg.num_card_planes
+            g_dim = self.model.cfg.global_dim
+            cp_buf = torch.zeros((bb, n_cp, NUM_CARDS_KIND), dtype=torch.bfloat16, device=dev)
+            gf_buf = torch.zeros((bb, g_dim), dtype=torch.bfloat16, device=dev)
+            sctx_buf = torch.zeros((bb, s_dim), dtype=torch.bfloat16, device=dev)
+            oc_buf = torch.zeros((bb, 3, NUM_CARDS_KIND), dtype=torch.bfloat16, device=dev)
+
+            def _fn() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+                x_o = torch.cat([cp_buf, oc_buf], dim=1)
+                _, ocs = self.model.oracle_card_encoder(x_o)
+                oin = torch.cat([ocs, sctx_buf, gf_buf], dim=-1)
+                h = self.model.v_oracle_trunk(oin)
+                lg = self.model.v_oracle_dist(h)
+                ml = self.model.v_oracle_match(h).squeeze(-1)
+                pr = F.softmax(lg.float(), dim=-1)
+                ex = (pr * self.model.outcome_values).sum(dim=-1)
+                return lg, ex, ml
+
+            s = torch.cuda.Stream(device=dev)
+            s.wait_stream(torch.cuda.current_stream(dev))
+            with torch.cuda.stream(s), torch.inference_mode():
+                for _ in range(3):
+                    _fn()
+            torch.cuda.current_stream(dev).wait_stream(s)
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g), torch.inference_mode():
+                lg_buf, ex_buf, ml_buf = _fn()
+            entry = (g, cp_buf, gf_buf, sctx_buf, oc_buf, lg_buf, ex_buf, ml_buf)
+            self._oracle_graphs[bb] = entry
+
+        g, cp_buf, gf_buf, sctx_buf, oc_buf, lg_buf, ex_buf, ml_buf = entry
+        cp_buf[:B].copy_(card_planes, non_blocking=True)
+        gf_buf[:B].copy_(global_feat, non_blocking=True)
+        sctx_buf[:B].copy_(state_ctx, non_blocking=True)
+        oc_buf[:B].copy_(oracle_cards, non_blocking=True)
+        g.replay()
+        return lg_buf[:B].clone(), ex_buf[:B].clone(), ml_buf[:B].clone()
+
+
 # ---------------------------------------------------------------------------
 # Vectorized jagged-action segmented probability operations (FP32)
 # ---------------------------------------------------------------------------
@@ -601,6 +866,68 @@ def segmented_sample(
     chosen_local = chosen_global - offsets[:-1]
     chosen_lp = log_probs[chosen_global]
     return chosen_local, chosen_lp
+
+
+def expand_state_dict_compat(
+    model: EggerZeroNet,
+    src_sd: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Losslessly expand a v1/v2 checkpoint state_dict (e.g. 11/88/164) into a wider v3 model (14/96/180).
+
+    All newly added input columns are initialized strictly to zero while preserving exact channel
+    alignment for concatenated inputs (`joker_mlp`, `oracle_card_encoder`, `v_oracle_trunk`), so
+    a v2 checkpoint loaded into a v3 model produces mathematically identical outputs on all v3 inputs.
+    """
+    dst_sd = model.state_dict()
+    out: dict[str, torch.Tensor] = {}
+    for k, dst in dst_sd.items():
+        if k not in src_sd:
+            out[k] = dst.clone()
+            continue
+        src = src_sd[k]
+        if src.shape == dst.shape:
+            out[k] = src
+            continue
+
+        # Dimension mismatch: perform exact zero-padded channel expansion
+        new_t = torch.zeros_like(dst)
+        src_cast = src.to(dtype=dst.dtype, device=dst.device)
+
+        if k == "card_encoder.stem.weight" and src.ndim == 4 and src.shape[1] < dst.shape[1]:
+            new_t[:, : src.shape[1], :, :] = src_cast
+        elif k == "card_encoder.joker_mlp.0.weight" and src.ndim == 2 and src.shape[1] < dst.shape[1]:
+            # Concat order: [jokers (C_in), suited_mean (C)]
+            c_ch = dst.shape[0]
+            src_in = src.shape[1] - c_ch
+            dst_in = dst.shape[1] - c_ch
+            assert src_in > 0 and dst_in > src_in
+            new_t[:, :src_in] = src_cast[:, :src_in]
+            new_t[:, dst_in:] = src_cast[:, src_in:]
+        elif k == "oracle_card_encoder.stem.weight" and src.ndim == 4 and src.shape[1] < dst.shape[1]:
+            # Concat order: [card_planes (C_in), oracle_cards (3)]
+            src_in = src.shape[1] - 3
+            dst_in = dst.shape[1] - 3
+            assert src_in > 0 and dst_in > src_in
+            new_t[:, :src_in, :, :] = src_cast[:, :src_in, :, :]
+            new_t[:, dst_in:, :, :] = src_cast[:, src_in:, :, :]
+        elif k == "oracle_card_encoder.joker_mlp.0.weight" and src.ndim == 2 and src.shape[1] < dst.shape[1]:
+            # Concat order: [card_planes_jokers (C_in), oracle_jokers (3), suited_mean (C_o)]
+            c_ch = dst.shape[0]
+            tail = 3 + c_ch
+            src_in = src.shape[1] - tail
+            dst_in = dst.shape[1] - tail
+            assert src_in > 0 and dst_in > src_in
+            new_t[:, :src_in] = src_cast[:, :src_in]
+            new_t[:, dst_in:] = src_cast[:, src_in:]
+        elif k in ("global_mlp.0.weight", "v_oracle_trunk.0.weight", "pol_act_mlp.0.weight") and src.ndim == 2 and src.shape[1] < dst.shape[1]:
+            # New features strictly appended at the end of global_feat / action_feats
+            new_t[:, : src.shape[1]] = src_cast
+        else:
+            raise ValueError(
+                f"Incompatible parameter shape for '{k}': checkpoint {tuple(src.shape)} vs model {tuple(dst.shape)}"
+            )
+        out[k] = new_t
+    return out
 
 
 def segmented_entropy_and_kl(

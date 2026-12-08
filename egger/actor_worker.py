@@ -25,6 +25,8 @@ from guandan_rlcard.game.player import GuandanPlayer
 from egger.encoding import (
     HistoryTracker,
     card_objs_to_counts,
+    cards_strs_to_counts,
+    choose_best_tribute_action,
     encode_observation,
     encode_oracle_hands,
 )
@@ -101,9 +103,14 @@ class _ActorPlayer(GuandanPlayer):
         self._slot = slot_ref
 
     def tribute_act(self, actionLists, rank):
-        act = _choose_tribute_action(actionLists)
-        self.execute_tribute(act)
         cur_rank = CARD_RANK_INDEX[rank]
+        if len(actionLists) == 1:
+            act = actionLists[0]
+        else:
+            act = choose_best_tribute_action(
+                actionLists, cards_strs_to_counts(self.current_hand_str), cur_rank
+            )
+        self.execute_tribute(act)
         self._slot.tracker.record_tribute(
             payer=self.player_id,
             receiver=-1,
@@ -114,24 +121,39 @@ class _ActorPlayer(GuandanPlayer):
         return act
 
     def back_act(self, actionLists, rank, tribute_result):
+        cur_rank = CARD_RANK_INDEX[rank]
+        my_payer = -1
+        for payer, receiver, card_str in tribute_result:
+            self._slot.tracker.record_tribute(
+                payer=int(payer),
+                receiver=int(receiver),
+                card_str=card_str,
+                cur_rank=cur_rank,
+                is_back=False,
+            )
+            if int(receiver) == self.player_id:
+                my_payer = int(payer)
         act = _choose_back_action(actionLists, self.current_hand_str, rank, self._slot.rng)
         self.execute_back(act)
-        cur_rank = CARD_RANK_INDEX[rank]
-        # Record receiver from tribute_result [[payer, receiver, card_str], ...]
-        for payer, receiver, _ in tribute_result:
-            if receiver == self.player_id:
-                self._slot.tracker.received_tribute[receiver] = 1.0
-                self._slot.tracker.record_tribute(
-                    payer=self.player_id,
-                    receiver=payer,
-                    card_str=act[2][0],
-                    cur_rank=cur_rank,
-                    is_back=True,
-                )
-                break
+        self._slot.tracker.record_tribute(
+            payer=self.player_id,
+            receiver=my_payer,
+            card_str=act[2][0],
+            cur_rank=cur_rank,
+            is_back=True,
+        )
         return act
 
+    def reset(self):
+        super().reset()
+        ext = self._slot.ext_agents[self.player_id]
+        if ext is not None:
+            ext.reset()
+
     def on_episode_end(self, deal_summary, winner_team):
+        ext = self._slot.ext_agents[self.player_id]
+        if ext is not None and hasattr(ext, "on_episode_end"):
+            ext.on_episode_end(deal_summary, winner_team)
         if self.player_id == 0:
             self._slot.last_deal_summary = (deal_summary, int(winner_team))
             # Reset tracker BEFORE rank_update calls initiate_game() / _tribute_phase()
@@ -139,7 +161,7 @@ class _ActorPlayer(GuandanPlayer):
 
 
 class _GameSlot:
-    """Manages one concurrent GuandanGame and per-deal trajectory buffers."""
+    """Manages one concurrent GuandanGame with per-seat FCP + Human-BC + SOTA bot support."""
 
     def __init__(
         self,
@@ -147,15 +169,28 @@ class _GameSlot:
         seed: int,
         mixed_level_prob: float = 0.5,
         league_prob: float = 0.2,
+        worker_mode: str = "fast",
+        has_human_bc: bool = False,
+        adhoc_human_prob: float = 0.24,
+        adhoc_fcp_prob: float = 0.14,
+        fast_ext_prob: float = 0.08,
+        ext_cls_cache: dict[str, Any] | None = None,
     ) -> None:
         self.slot_id = slot_id
         self.rng = np.random.default_rng(seed)
         self.mixed_level_prob = mixed_level_prob
         self.league_prob = league_prob
+        self.worker_mode = worker_mode
+        self.has_human_bc = has_human_bc
+        self.adhoc_human_prob = adhoc_human_prob if has_human_bc else 0.0
+        self.adhoc_fcp_prob = adhoc_fcp_prob
+        self.fast_ext_prob = fast_ext_prob
+        self.ext_cls_cache = ext_cls_cache if ext_cls_cache is not None else {}
 
         self.game = GuandanGame()
         self.game.perfect_info = False
         self.tracker = HistoryTracker()
+        self.ext_agents: list[Any] = [None, None, None, None]
         self.players = [
             _ActorPlayer(i, np.random.RandomState(seed + i * 31), self)
             for i in range(4)
@@ -164,7 +199,11 @@ class _GameSlot:
         self.state: dict[str, Any] = {}
         self.pid: int = 0
         self.last_deal_summary: tuple[dict[str, Any], int] | None = None
-        self.team_slots = [0, 0]  # 0=learner, 1=opp_snapshot
+        # Per-seat policy slots: 0=learner, 1=pfsp_opp, 2=human_bc, 3=local_cpu_bot
+        self.seat_slots: list[int] = [0, 0, 0, 0]
+        self.seat_temps: list[float] = [1.0, 1.0, 1.0, 1.0]
+        self.match_tag: str = "sp"
+        self.learner_team: int = 0
         self.player_traj: list[list[dict[str, Any]]] = [[] for _ in range(4)]
         self.pending_sample: dict[str, Any] | None = None
 
@@ -175,18 +214,146 @@ class _GameSlot:
 
         self._reset_episode()
 
+    def _assign_seats(self) -> None:
+        """Sample per-seat policy composition for 2v2 SOTA + 1+1 Ad-Hoc generalization."""
+        self.seat_slots = [0, 0, 0, 0]
+        self.seat_temps = [1.0, 1.0, 1.0, 1.0]
+        self.ext_agents = [None, None, None, None]
+
+        if self.worker_mode == "sota":
+            from egger.opponents import make_external_agent
+
+            bot_spec = "danks_v3pro" if self.rng.random() < 0.65 else "danzero"
+            u = self.rng.random()
+            if u < 0.50:
+                # 2v2 Learner vs External SOTA
+                l_team = int(self.rng.integers(0, 2))
+                self.learner_team = l_team
+                self.match_tag = f"2v2_{bot_spec}"
+                for p in range(4):
+                    if (p & 1) != l_team:
+                        self.seat_slots[p] = 3
+            elif u < 0.75 or not self.has_human_bc:
+                # 1+1 Ad-Hoc Lift: Learner + Bot vs Bot + Bot
+                p_l = int(self.rng.integers(0, 4))
+                self.learner_team = p_l & 1
+                self.match_tag = f"1v1_{bot_spec}"
+                self.seat_slots = [3, 3, 3, 3]
+                self.seat_slots[p_l] = 0
+            else:
+                # 1+1 Head-to-Head w/ Human-BC: (Learner + HumanBC) vs (Bot + HumanBC)
+                p_l = int(self.rng.integers(0, 4))
+                p_p = (p_l + 2) & 3
+                p_b = (p_l + 1) & 3
+                p_bh = (p_l + 3) & 3
+                if self.rng.random() < 0.5:
+                    p_b, p_bh = p_bh, p_b
+                t_h = float(self.rng.choice([0.0, 0.5, 0.85]))
+                self.learner_team = p_l & 1
+                self.match_tag = f"h2h_{bot_spec}"
+                self.seat_slots[p_l] = 0
+                self.seat_slots[p_p] = 2
+                self.seat_temps[p_p] = t_h
+                self.seat_slots[p_b] = 3
+                self.seat_slots[p_bh] = 2
+                self.seat_temps[p_bh] = t_h
+
+            for p in range(4):
+                if self.seat_slots[p] == 3:
+                    self.ext_agents[p] = make_external_agent(
+                        bot_spec,
+                        p,
+                        np.random.RandomState(int(self.rng.integers(0, 2**31 - 1))),
+                        cls_cache=self.ext_cls_cache,
+                        device="cpu",
+                    )
+            return
+
+        # Fast worker mode (zero torch import!)
+        u = self.rng.random()
+        p_hum = self.adhoc_human_prob
+        p_fcp = p_hum + self.adhoc_fcp_prob
+        p_leg = p_fcp + self.league_prob
+        p_ext = p_leg + self.fast_ext_prob
+
+        if u < p_hum:
+            # 1+1 Ad-Hoc Human-BC Co-Play (diverse human skill via temperature)
+            p_l = int(self.rng.integers(0, 4))
+            p_p = (p_l + 2) & 3
+            self.learner_team = p_l & 1
+            t_partner = float(self.rng.choice([0.0, 0.5, 0.85, 1.15]))
+            t_opp = float(self.rng.choice([0.0, 0.5, 0.85]))
+            if self.rng.random() < 0.70:
+                self.seat_slots = [2, 2, 2, 2]
+                self.seat_temps = [t_opp, t_opp, t_opp, t_opp]
+                self.match_tag = "adhoc_human"
+            else:
+                # Carrying a human against strong PFSP AI opponents!
+                self.seat_slots = [1, 1, 1, 1]
+                self.seat_temps = [0.6, 0.6, 0.6, 0.6]
+                self.match_tag = "adhoc_human_vs_ai"
+            self.seat_slots[p_l] = 0
+            self.seat_temps[p_l] = 1.0
+            self.seat_slots[p_p] = 2
+            self.seat_temps[p_p] = t_partner
+        elif u < p_fcp:
+            # 1+1 Ad-Hoc FCP Snapshot Co-Play
+            p_l = int(self.rng.integers(0, 4))
+            self.learner_team = p_l & 1
+            t_fcp = float(self.rng.choice([0.0, 0.6, 1.0]))
+            self.seat_slots = [1, 1, 1, 1]
+            self.seat_temps = [t_fcp, t_fcp, t_fcp, t_fcp]
+            self.seat_slots[p_l] = 0
+            self.seat_temps[p_l] = 1.0
+            self.match_tag = "adhoc_fcp"
+        elif u < p_leg:
+            # 2v2 PFSP League
+            opp_team = int(self.rng.integers(0, 2))
+            self.learner_team = 1 - opp_team
+            t_opp = 0.0 if self.rng.random() < 0.40 else 1.0
+            for p in range(4):
+                if (p & 1) == opp_team:
+                    self.seat_slots[p] = 1
+                    self.seat_temps[p] = t_opp
+            self.match_tag = "league"
+        elif u < p_ext:
+            # Fast pure-Python rule SOTA bots (NJUPT / base5): 50% 2v2, 50% 1+1
+            from egger.opponents import make_external_agent
+
+            bot_spec = "njupt" if self.rng.random() < 0.75 else "base5"
+            if self.rng.random() < 0.50:
+                l_team = int(self.rng.integers(0, 2))
+                self.learner_team = l_team
+                self.match_tag = f"2v2_{bot_spec}"
+                for p in range(4):
+                    if (p & 1) != l_team:
+                        self.seat_slots[p] = 3
+            else:
+                p_l = int(self.rng.integers(0, 4))
+                self.learner_team = p_l & 1
+                self.match_tag = f"1v1_{bot_spec}"
+                self.seat_slots = [3, 3, 3, 3]
+                self.seat_slots[p_l] = 0
+            for p in range(4):
+                if self.seat_slots[p] == 3:
+                    self.ext_agents[p] = make_external_agent(
+                        bot_spec,
+                        p,
+                        np.random.RandomState(int(self.rng.integers(0, 2**31 - 1))),
+                        cls_cache=self.ext_cls_cache,
+                        device="cpu",
+                    )
+        else:
+            # Pure 2v2 Self-Play
+            self.learner_team = 0
+            self.match_tag = "sp"
+
     def _reset_episode(self) -> None:
         self.game.np_random = np.random.RandomState(int(self.rng.integers(0, 2**31 - 1)))
         self.tracker.reset()
         self.last_deal_summary = None
         self.player_traj = [[] for _ in range(4)]
-
-        # League assignment: 20% games pit learner (slot 0) vs frozen opponent (slot 1)
-        if self.rng.random() < self.league_prob:
-            opp_team = int(self.rng.integers(0, 2))
-            self.team_slots = [1 if opp_team == 0 else 0, 1 if opp_team == 1 else 0]
-        else:
-            self.team_slots = [0, 0]
+        self._assign_seats()
 
         self.state, self.pid = self.game.init_game(self.players)
 
@@ -212,40 +379,70 @@ class _GameSlot:
             self.pid = rnd.current_player
 
         self._snapshot_deal_meta()
-        self._skip_empty_turns()
+        self._skip_non_gpu_turns()
 
     def _snapshot_deal_meta(self) -> None:
         self.cur_rank_before = int(self.game.cur_rank)
         self.team_ranks_before = (int(self.game.team0_rank), int(self.game.team1_rank))
         self.play_team_before = int(self.game.round.play_team)
 
-    def _skip_empty_turns(
+    def _skip_non_gpu_turns(
         self, gamma: float = 1.0, gae_lambda: float = 0.92
-    ) -> tuple[list[dict[str, Any]], int, int, int, int]:
+    ) -> tuple[list[dict[str, Any]], int, int, int, int, dict[str, list[int]]]:
         extra_samples: list[dict[str, Any]] = []
         d_cnt = 0
         g_cnt = 0
         ld_cnt = 0
         lw_cnt = 0
+        tag_stats: dict[str, list[int]] = {}
         while not self.game.is_over():
-            if self.state.get("actions") and self.players[self.pid].current_hand:
-                return extra_samples, d_cnt, g_cnt, ld_cnt, lw_cnt
-            self.state, self.pid = self.game.step([])
+            pid = self.pid
+            actions = self.state.get("actions")
+            has_hand = bool(self.players[pid].current_hand)
+            if actions and has_hand:
+                if self.seat_slots[pid] != 3:
+                    return extra_samples, d_cnt, g_cnt, ld_cnt, lw_cnt, tag_stats
+                # Step local CPU external SOTA bot synchronously
+                self.tracker.sync_from_state(self.state, self.cur_rank_before)
+                ext = self.ext_agents[pid]
+                ext.set_current_hand(self.players[pid].current_hand)
+                chosen_act = ext.step(self.state)
+                if not chosen_act:
+                    chosen_act = actions[0]
+                is_lead = (
+                    self.game.round.greater_player is None
+                    or self.game.round.greater_player.player_id == pid
+                )
+                is_out_after = (
+                    chosen_act[0] != "PASS"
+                    and len(chosen_act[2]) == len(self.players[pid].current_hand)
+                )
+                self.tracker.record_ply(pid, chosen_act, self.cur_rank_before, is_lead, is_out_after)
+                self.tracker.trace_len = len(self.game.round.trace) + 1
+                self.state, self.pid = self.game.step(chosen_act)
+            else:
+                self.state, self.pid = self.game.step([])
+
             if self.last_deal_summary is not None:
-                # Deal ended on an empty wind-follow turn; tracker was already reset in on_episode_end
-                s_fin, l_d, l_w = self._finalize_deal(gamma=gamma, gae_lambda=gae_lambda)
+                s_fin, l_d, l_w, t_tag, t_win = self._finalize_deal(gamma=gamma, gae_lambda=gae_lambda)
                 extra_samples.extend(s_fin)
                 d_cnt += 1
                 ld_cnt += l_d
                 lw_cnt += l_w
+                st = tag_stats.get(t_tag)
+                if st is None:
+                    tag_stats[t_tag] = [1, t_win]
+                else:
+                    st[0] += 1
+                    st[1] += t_win
                 if self.game.is_over():
                     g_cnt += 1
                     self._reset_episode()
-                    return extra_samples, d_cnt, g_cnt, ld_cnt, lw_cnt
+                    return extra_samples, d_cnt, g_cnt, ld_cnt, lw_cnt, tag_stats
                 if not self.tracker.plies:
                     self.tracker.record_resist()
                 self._snapshot_deal_meta()
-        return extra_samples, d_cnt, g_cnt, ld_cnt, lw_cnt
+        return extra_samples, d_cnt, g_cnt, ld_cnt, lw_cnt, tag_stats
 
     def build_request(self) -> dict[str, Any]:
         self.tracker.sync_from_state(self.state, self.cur_rank_before)
@@ -254,8 +451,8 @@ class _GameSlot:
         hands_list = [p.current_hand for p in self.players]
         oracle_cards = encode_oracle_hands(hands_list, self.pid, are_strings=False)
 
-        team_id = self.pid & 1
-        policy_slot = self.team_slots[team_id]
+        policy_slot = self.seat_slots[self.pid]
+        temp = self.seat_temps[self.pid]
         actions = self.state["actions"]
 
         self.pending_sample = {
@@ -273,6 +470,7 @@ class _GameSlot:
         return {
             "slot_id": self.slot_id,
             "policy_slot": policy_slot,
+            "temp": temp,
             "card_planes": self.pending_sample["card_planes"],
             "global_feat": self.pending_sample["global_feat"],
             "hist_disc": self.pending_sample["hist_disc"],
@@ -289,7 +487,7 @@ class _GameSlot:
         v_local: float,
         gamma: float,
         gae_lambda: float,
-    ) -> tuple[list[dict[str, Any]], int, int, int, int]:
+    ) -> tuple[list[dict[str, Any]], int, int, int, int, dict[str, list[int]]]:
         """Advance the game with chosen action_idx; return completed deal samples & stats."""
         assert self.pending_sample is not None
         sample = self.pending_sample
@@ -300,7 +498,6 @@ class _GameSlot:
         pid = sample["pid"]
         cur_rank = self.cur_rank_before
 
-        # Track ply immediately for our own action
         is_lead = (
             self.game.round.greater_player is None
             or self.game.round.greater_player.player_id == pid
@@ -331,40 +528,48 @@ class _GameSlot:
         self.tracker.trace_len = len(self.game.round.trace) + 1
 
         self.state, self.pid = self.game.step(chosen_act)
-        # Note: if deal ended inside game.step(), rank_update() already called reset()
-        # on round, so trace was cleared; reset tracker cleanly on deal end.
         completed_samples: list[dict[str, Any]] = []
         deals_done = 0
         games_done = 0
         league_deals = 0
         league_wins = 0
+        tag_stats: dict[str, list[int]] = {}
 
         if self.last_deal_summary is not None:
-            completed_samples, league_deals, league_wins = self._finalize_deal(
+            completed_samples, league_deals, league_wins, t_tag, t_win = self._finalize_deal(
                 gamma=gamma, gae_lambda=gae_lambda
             )
             deals_done = 1
+            tag_stats[t_tag] = [1, t_win]
             if self.game.is_over():
                 games_done = 1
                 self._reset_episode()
-                return completed_samples, deals_done, games_done, league_deals, league_wins
-            # If a non-first deal started without any tribute plies, resist occurred
+                return completed_samples, deals_done, games_done, league_deals, league_wins, tag_stats
             if not self.tracker.plies:
                 self.tracker.record_resist()
             self._snapshot_deal_meta()
 
-        ex_s, ex_d, ex_g, ex_ld, ex_lw = self._skip_empty_turns(gamma=gamma, gae_lambda=gae_lambda)
+        ex_s, ex_d, ex_g, ex_ld, ex_lw, ex_ts = self._skip_non_gpu_turns(
+            gamma=gamma, gae_lambda=gae_lambda
+        )
         if ex_s:
             completed_samples.extend(ex_s)
         deals_done += ex_d
         games_done += ex_g
         league_deals += ex_ld
         league_wins += ex_lw
-        return completed_samples, deals_done, games_done, league_deals, league_wins
+        for k, v in ex_ts.items():
+            cur = tag_stats.get(k)
+            if cur is None:
+                tag_stats[k] = [v[0], v[1]]
+            else:
+                cur[0] += v[0]
+                cur[1] += v[1]
+        return completed_samples, deals_done, games_done, league_deals, league_wins, tag_stats
 
     def _finalize_deal(
         self, gamma: float = 1.0, gae_lambda: float = 0.92
-    ) -> tuple[list[dict[str, Any]], int, int]:
+    ) -> tuple[list[dict[str, Any]], int, int, str, int]:
         summary, winner_team = self.last_deal_summary
         self.last_deal_summary = None
         finish = summary["result"]
@@ -417,14 +622,13 @@ class _GameSlot:
                 item["match_target"] = float(match_target)
                 out.append(item)
 
-        league_deals = 1 if self.team_slots[0] != self.team_slots[1] else 0
-        league_wins = 0
-        if league_deals:
-            learner_team = 0 if self.team_slots[0] == 0 else 1
-            league_wins = 1 if winner_team == learner_team else 0
+        league_deals = 1 if self.match_tag == "league" else 0
+        learner_won = 1 if winner_team == self.learner_team else 0
+        league_wins = learner_won if league_deals else 0
+        tag = self.match_tag
 
         self.player_traj = [[] for _ in range(4)]
-        return out, league_deals, league_wins
+        return out, league_deals, league_wins, tag, learner_won
 
 
 def actor_worker_loop(
@@ -435,15 +639,27 @@ def actor_worker_loop(
     gamma: float = 1.0,
     gae_lambda: float = 0.92,
     mixed_level_prob: float = 0.5,
-    league_prob: float = 0.2,
+    league_prob: float = 0.16,
+    worker_mode: str = "fast",
+    has_human_bc: bool = False,
+    adhoc_human_prob: float = 0.24,
+    adhoc_fcp_prob: float = 0.14,
+    fast_ext_prob: float = 0.08,
 ) -> None:
     """Main loop executed inside a spawned CPU worker process."""
+    ext_cls_cache: dict[str, Any] = {}
     slots = [
         _GameSlot(
             slot_id=i,
             seed=seed + worker_id * 10007 + i * 97,
             mixed_level_prob=mixed_level_prob,
             league_prob=league_prob,
+            worker_mode=worker_mode,
+            has_human_bc=has_human_bc,
+            adhoc_human_prob=adhoc_human_prob,
+            adhoc_fcp_prob=adhoc_fcp_prob,
+            fast_ext_prob=fast_ext_prob,
+            ext_cls_cache=ext_cls_cache,
         )
         for i in range(ring_size)
     ]
@@ -464,8 +680,9 @@ def actor_worker_loop(
             games_done = 0
             league_deals = 0
             league_wins = 0
+            tag_stats_all: dict[str, list[int]] = {}
             for idx, slot in enumerate(slots):
-                samples, d_cnt, g_cnt, ld_cnt, lw_cnt = slot.apply_decision(
+                samples, d_cnt, g_cnt, ld_cnt, lw_cnt, t_stats = slot.apply_decision(
                     action_idx=int(act_indices[idx]),
                     log_prob=float(log_probs[idx]),
                     v_oracle=float(v_oracles[idx]),
@@ -479,9 +696,26 @@ def actor_worker_loop(
                 games_done += g_cnt
                 league_deals += ld_cnt
                 league_wins += lw_cnt
+                for k, v in t_stats.items():
+                    cur = tag_stats_all.get(k)
+                    if cur is None:
+                        tag_stats_all[k] = [v[0], v[1]]
+                    else:
+                        cur[0] += v[0]
+                        cur[1] += v[1]
 
             if completed_batch or deals_done > 0:
-                conn.send(("DATA", completed_batch, deals_done, games_done, league_deals, league_wins))
+                conn.send(
+                    (
+                        "DATA",
+                        completed_batch,
+                        deals_done,
+                        games_done,
+                        league_deals,
+                        league_wins,
+                        tag_stats_all,
+                    )
+                )
     except (EOFError, BrokenPipeError, OSError):
         pass
     finally:

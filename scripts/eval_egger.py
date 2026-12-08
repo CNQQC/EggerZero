@@ -37,6 +37,8 @@ def evaluate_matchup(
     use_q_only: bool = False,
     workers: int = 0,
     show_progress: bool = False,
+    spec_a2: str | None = None,
+    spec_b2: str | None = None,
 ) -> dict[str, Any]:
     return evaluate_matchup_fast(
         spec_a=spec_a,
@@ -50,17 +52,21 @@ def evaluate_matchup(
         workers=workers,
         show_progress=show_progress,
         verbose=True,
+        spec_a2=spec_a2,
+        spec_b2=spec_b2,
     )
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Evaluate EggerZero against baselines")
+    p = argparse.ArgumentParser(description="Evaluate EggerZero against baselines (2v2 and 1+1 ad-hoc)")
     p.add_argument(
         "--a",
         required=True,
-        help="Agent A spec: egger:<path>, egger_ema:<path>, egger_search:<path>, egger_search_ema:<path>, danzero, base5, random",
+        help="Team A seat-1 spec: egger:<path>, egger_ema:<path>, egger_search_ema:<path>, human_bc:<path>, danks_v3, danks_v3pro, danzero, perfectdan, base5, random",
     )
-    p.add_argument("--b", required=True, help="Agent B spec")
+    p.add_argument("--a2", type=str, default=None, help="Optional Team A partner spec (default: same as --a)")
+    p.add_argument("--b", required=True, help="Team B seat-1 spec")
+    p.add_argument("--b2", type=str, default=None, help="Optional Team B partner spec (default: same as --b)")
     p.add_argument("--seeds", type=int, default=5, help="Number of duplicate seeds (x2 for seat swap)")
     p.add_argument("--seed", type=int, default=7000)
     p.add_argument("--device", type=str, default="cuda")
@@ -106,6 +112,8 @@ def main() -> None:
         use_q_only=args.use_q_only,
         workers=args.workers,
         show_progress=args.progress,
+        spec_a2=args.a2,
+        spec_b2=args.b2,
     )
 
 

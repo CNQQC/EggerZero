@@ -25,6 +25,7 @@ from egger.encoding import HIST_CONT_DIM, HIST_DISC_DIM
 from egger.model import (
     EggerZeroNet,
     ModelConfig,
+    expand_state_dict_compat,
     segmented_entropy_and_kl,
     segmented_log_softmax,
     segmented_sample,
@@ -64,7 +65,13 @@ class TrainConfig:
     gae_lambda: float = 0.92
     ref_ema_decay: float = 0.992
     mixed_level_prob: float = 0.5
-    league_prob: float = 0.25
+    league_prob: float = 0.16
+    adhoc_human_prob: float = 0.24
+    adhoc_fcp_prob: float = 0.14
+    fast_ext_prob: float = 0.08
+    sota_workers: int = 0
+    sota_ring_size: int = 8
+    eval_danks: bool = False
     opp_switch_interval: int = 10
     snapshot_interval: int = 50
     eval_interval: int = 50
@@ -170,6 +177,34 @@ def _compute_threat_targets(oracle_cards: torch.Tensor, card_planes: torch.Tenso
     return torch.stack([has_bomb, has_joker, has_wc], dim=-1)  # [B, 3, 3]
 
 
+def _sample_with_temps(
+    logits: torch.Tensor,
+    batch_idx: torch.Tensor,
+    offsets: torch.Tensor,
+    temps: list[float],
+) -> torch.Tensor:
+    """Vectorized per-item temperature sampling (exact greedy when temp <= 0.0)."""
+    B = len(temps)
+    t_arr = torch.tensor(temps, dtype=torch.float32, device=logits.device)
+    is_greedy = t_arr <= 0.0
+    eff_t = torch.where(is_greedy, torch.ones_like(t_arr), t_arr)
+    scaled = logits.float() / eff_t[batch_idx]
+    lp, _ = segmented_log_softmax(scaled, batch_idx, B)
+    N = lp.numel()
+    u = torch.rand(N, device=lp.device, dtype=torch.float32).clamp_(1e-6, 1.0 - 1e-6)
+    gumbel = -torch.log(-torch.log(u))
+    scores = torch.where(is_greedy[batch_idx], lp, lp + gumbel)
+    max_s = torch.full((B,), -1e9, device=lp.device, dtype=torch.float32)
+    max_s.scatter_reduce_(0, batch_idx, scores, reduce="amax", include_self=True)
+    is_max = scores >= max_s[batch_idx]
+    pos = torch.arange(N, device=lp.device, dtype=torch.long)
+    cand = torch.where(is_max, pos, torch.full_like(pos, N))
+    chosen_global = torch.full((B,), N, device=lp.device, dtype=torch.long)
+    chosen_global.scatter_reduce_(0, batch_idx, cand, reduce="amin", include_self=True)
+    chosen_global = torch.minimum(chosen_global, offsets[1:] - 1)
+    return chosen_global - offsets[:-1]
+
+
 class EggerTrainer:
     def __init__(
         self,
@@ -177,6 +212,8 @@ class EggerTrainer:
         mcfg: Optional[ModelConfig] = None,
         resume_path: Optional[str] = None,
         init_from_ema: Optional[str] = None,
+        human_bc_path: Optional[str] = None,
+        seed_opp_paths: Optional[list[str]] = None,
     ) -> None:
         self.tcfg = tcfg
         self.mcfg = mcfg or ModelConfig()
@@ -200,6 +237,18 @@ class EggerTrainer:
             p.requires_grad_(False)
         for p in self.opp_model.parameters():
             p.requires_grad_(False)
+
+        self.human_model: Optional[EggerZeroNet] = None
+        self.eval_human_model: Optional[EggerZeroNet] = None
+        if human_bc_path:
+            h_ckpt = torch.load(human_bc_path, map_location=self.device, weights_only=False)
+            h_raw = h_ckpt.get("ref_state_dict", h_ckpt["model_state_dict"])
+            self.human_model = EggerZeroNet(self.mcfg).to(self.device).eval()
+            self.human_model.load_state_dict(expand_state_dict_compat(self.human_model, h_raw))
+            for p in self.human_model.parameters():
+                p.requires_grad_(False)
+            self.eval_human_model = copy.deepcopy(self.human_model).to(self.device).eval()
+            print(f"[EggerTrainer] Loaded frozen Human-BC co-play model from {human_bc_path}", flush=True)
 
         oracle_prefixes = (
             "oracle_card_encoder.",
@@ -254,7 +303,40 @@ class EggerTrainer:
                     "step": 0,
                     "wr": 0.5,
                     "deals": 0,
+                    "pinned": False,
                 }
+            )
+
+        # Pin Human-BC and any extra seed opponents (e.g. egger_v2_p2) permanently into PFSP pool
+        if self.human_model is not None:
+            self.league_pool.append(
+                {
+                    "sd": {k: v.detach().cpu().clone() for k, v in self.human_model.state_dict().items()},
+                    "step": -1,
+                    "wr": 0.5,
+                    "deals": 0,
+                    "pinned": True,
+                }
+            )
+        if seed_opp_paths:
+            for spath in seed_opp_paths:
+                s_ckpt = torch.load(spath, map_location="cpu", weights_only=False)
+                s_raw = s_ckpt.get("ref_state_dict", s_ckpt["model_state_dict"])
+                s_exp = expand_state_dict_compat(self.model, s_raw)
+                self.league_pool.append(
+                    {
+                        "sd": {k: v.detach().cpu().clone() for k, v in s_exp.items()},
+                        "step": -2,
+                        "wr": 0.4,  # prioritize strong seed opponent in PFSP!
+                        "deals": 0,
+                        "pinned": True,
+                    }
+                )
+                print(f"[EggerTrainer] Pinned seed league opponent from {spath}", flush=True)
+            # Start active opp_model on the strongest pinned seed opponent
+            self.active_opp_idx = len(self.league_pool) - 1
+            self.opp_model.load_state_dict(
+                {k: v.to(self.device) for k, v in self.league_pool[self.active_opp_idx]["sd"].items()}
             )
 
     def save_checkpoint(self, filename: str) -> Path:
@@ -279,7 +361,8 @@ class EggerTrainer:
     def init_from_ema_checkpoint(self, path: str) -> None:
         """Warm-start weights from a checkpoint's EMA ref_state_dict with fresh schedule & optimizer."""
         ckpt = torch.load(path, map_location=self.device, weights_only=False)
-        ema_sd = ckpt.get("ref_state_dict", ckpt["model_state_dict"])
+        raw_sd = ckpt.get("ref_state_dict", ckpt["model_state_dict"])
+        ema_sd = expand_state_dict_compat(self.model, raw_sd)
         self.model.load_state_dict(ema_sd)
         self.ref_model.load_state_dict(ema_sd)
         self.infer_model.load_state_dict(ema_sd)
@@ -297,12 +380,17 @@ class EggerTrainer:
 
     def load_checkpoint(self, path: str) -> None:
         ckpt = torch.load(path, map_location=self.device, weights_only=False)
-        self.model.load_state_dict(ckpt["model_state_dict"])
+        sd = expand_state_dict_compat(self.model, ckpt["model_state_dict"])
+        self.model.load_state_dict(sd)
         if "ref_state_dict" in ckpt:
-            self.ref_model.load_state_dict(ckpt["ref_state_dict"])
+            self.ref_model.load_state_dict(expand_state_dict_compat(self.ref_model, ckpt["ref_state_dict"]))
         else:
-            self.ref_model.load_state_dict(ckpt["model_state_dict"])
-        if "optimizer_state_dict" in ckpt:
+            self.ref_model.load_state_dict(sd)
+        shapes_match = all(
+            k in ckpt["model_state_dict"] and ckpt["model_state_dict"][k].shape == v.shape
+            for k, v in self.model.state_dict().items()
+        )
+        if shapes_match and "optimizer_state_dict" in ckpt:
             opt_sd = ckpt["optimizer_state_dict"]
             if len(opt_sd.get("param_groups", [])) == len(self.optimizer.param_groups):
                 self.optimizer.load_state_dict(opt_sd)
@@ -335,6 +423,7 @@ class EggerTrainer:
 
         learner_pos = [i for i, r in enumerate(reqs) if r["policy_slot"] == 0]
         opp_pos = [i for i, r in enumerate(reqs) if r["policy_slot"] == 1]
+        human_pos = [i for i, r in enumerate(reqs) if r["policy_slot"] == 2]
 
         self.infer_model.eval()
         if learner_pos:
@@ -381,11 +470,31 @@ class EggerTrainer:
                     offsets=batch["offsets"],
                     max_actions=batch["max_actions"],
                 )
-            log_probs, _ = segmented_log_softmax(out["logits"], batch["batch_idx"], len(sub))
-            chosen, _ = segmented_sample(
-                log_probs, batch["batch_idx"], batch["offsets"], greedy=False
-            )
+            temps = [float(r.get("temp", 1.0)) for r in sub]
+            chosen = _sample_with_temps(out["logits"], batch["batch_idx"], batch["offsets"], temps)
             act_idx_out[np.asarray(opp_pos, dtype=np.int64)] = chosen.cpu().numpy()
+
+        if human_pos:
+            h_mod = self.human_model if self.human_model is not None else self.opp_model
+            sub = [reqs[i] for i in human_pos]
+            batch = _collate_batch(sub, self.device, include_targets=False)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp_enabled):
+                out = h_mod.forward_act(
+                    batch["card_planes"],
+                    batch["global_feat"],
+                    batch["hist_disc"],
+                    batch["hist_cont"],
+                    batch["hist_len"],
+                    batch["action_feats"],
+                    batch["batch_idx"],
+                    oracle_cards=None,
+                    compute_belief=False,
+                    offsets=batch["offsets"],
+                    max_actions=batch["max_actions"],
+                )
+            temps = [float(r.get("temp", 0.5)) for r in sub]
+            chosen = _sample_with_temps(out["logits"], batch["batch_idx"], batch["offsets"], temps)
+            act_idx_out[np.asarray(human_pos, dtype=np.int64)] = chosen.cpu().numpy()
 
         return act_idx_out, lp_out, vora_out, vloc_out
 
@@ -674,16 +783,21 @@ class EggerTrainer:
                 if need_snap:
                     snap_sd = {k: v.detach().cpu().clone() for k, v in self.model.state_dict().items()}
                     self.league_pool.append(
-                        {"sd": snap_sd, "step": self.update_step, "wr": 0.5, "deals": 0}
+                        {"sd": snap_sd, "step": self.update_step, "wr": 0.5, "deals": 0, "pinned": False}
                     )
-                    if len(self.league_pool) > 24:
-                        # Evict the easiest opponent among older snapshots while preserving the 6 newest
-                        evict_idx = max(range(len(self.league_pool) - 6), key=lambda i: self.league_pool[i]["wr"])
-                        del self.league_pool[evict_idx]
-                        if evict_idx < self.active_opp_idx:
-                            self.active_opp_idx -= 1
-                        elif evict_idx == self.active_opp_idx:
-                            self.active_opp_idx = len(self.league_pool) - 1
+                    if len(self.league_pool) > 28:
+                        # Evict the easiest non-pinned opponent among older snapshots while preserving the 6 newest
+                        evict_cands = [
+                            i for i in range(len(self.league_pool) - 6)
+                            if not self.league_pool[i].get("pinned", False)
+                        ]
+                        if evict_cands:
+                            evict_idx = max(evict_cands, key=lambda i: self.league_pool[i]["wr"])
+                            del self.league_pool[evict_idx]
+                            if evict_idx < self.active_opp_idx:
+                                self.active_opp_idx -= 1
+                            elif evict_idx == self.active_opp_idx:
+                                self.active_opp_idx = len(self.league_pool) - 1
                 if need_switch and self.league_pool:
                     if len(self.league_pool) == 1 or random.random() < 0.30:
                         self.active_opp_idx = len(self.league_pool) - 1
@@ -704,12 +818,17 @@ class EggerTrainer:
         num_seeds: int = 2,
         use_ema: bool = True,
         q_blend: float = 0.5,
+        adhoc_partner: Optional[str] = None,
     ) -> tuple[float, float]:
-        """Run fast batched-ring seat-swapped whole-game evaluation against a baseline."""
+        """Run fast batched-ring seat-swapped whole-game evaluation (2v2 or 1+1 ad-hoc)."""
         from egger.eval_runner import evaluate_system1_ring_inprocess
 
         eval_model = self.ref_model if use_ema else self.model
         eval_model.eval()
+        models_list: list[EggerZeroNet] = [eval_model]
+        if self.eval_human_model is not None:
+            models_list.append(self.eval_human_model)
+
         jobs: list[tuple[int, int, bool]] = []
         idx = 0
         for seed in range(9000, 9000 + num_seeds):
@@ -717,30 +836,50 @@ class EggerTrainer:
                 jobs.append((idx, seed, swap))
                 idx += 1
 
-        side_a_cfg = {
-            "spec": "egger_ema" if use_ema else "egger",
-            "is_egger": True,
-            "use_search": False,
-            "model_id": 0,
-            "q_blend": float(q_blend),
-            "use_q_only": False,
-        }
-        side_b_cfg = {
-            "spec": opponent,
-            "is_egger": False,
-            "use_search": False,
-            "model_id": -1,
-            "q_blend": 0.0,
-            "use_q_only": False,
-        }
+        def _cfg_for(spec: str) -> dict[str, Any]:
+            if spec == "self":
+                return {
+                    "spec": "egger_ema" if use_ema else "egger",
+                    "is_egger": True,
+                    "use_search": False,
+                    "model_id": 0,
+                    "q_blend": float(q_blend),
+                    "use_q_only": False,
+                    "temp": 0.0,
+                }
+            if spec == "human_bc" and self.human_model is not None:
+                return {
+                    "spec": "human_bc",
+                    "is_egger": True,
+                    "use_search": False,
+                    "model_id": 1,
+                    "q_blend": 0.0,
+                    "use_q_only": False,
+                    "temp": 0.0,
+                }
+            return {
+                "spec": spec,
+                "is_egger": False,
+                "use_search": False,
+                "model_id": -1,
+                "q_blend": 0.0,
+                "use_q_only": False,
+                "temp": 0.0,
+            }
+
+        side_a_cfg = _cfg_for("self")
+        side_a2_cfg = _cfg_for(adhoc_partner) if adhoc_partner is not None else side_a_cfg
+        side_b_cfg = _cfg_for(opponent)
         results = evaluate_system1_ring_inprocess(
-            models=[eval_model],
+            models=models_list,
             side_a_cfg=side_a_cfg,
             side_b_cfg=side_b_cfg,
             jobs=jobs,
             device=self.device,
             use_bf16=self.tcfg.use_bf16,
             ring_cap=len(jobs),
+            side_a2_cfg=side_a2_cfg,
+            side_b2_cfg=side_b_cfg,
         )
         total_games = len(results)
         game_wins = sum(r["a_won_game"] for r in results)
@@ -752,19 +891,28 @@ class EggerTrainer:
         ctx = mp.get_context("spawn")
         parent_conns: list[Connection] = []
         procs: list[mp.Process] = []
+        has_human = self.human_model is not None
+        n_sota = max(0, min(self.tcfg.sota_workers, self.tcfg.actors - 1))
         for wid in range(self.tcfg.actors):
+            w_mode = "sota" if wid < n_sota else "fast"
+            w_ring = self.tcfg.sota_ring_size if w_mode == "sota" else self.tcfg.ring_size
             p_conn, c_conn = ctx.Pipe()
             proc = ctx.Process(
                 target=actor_worker_loop,
                 args=(
                     wid,
                     c_conn,
-                    self.tcfg.ring_size,
+                    w_ring,
                     self.tcfg.seed,
                     self.tcfg.gamma,
                     self.tcfg.gae_lambda,
                     self.tcfg.mixed_level_prob,
                     self.tcfg.league_prob,
+                    w_mode,
+                    has_human,
+                    self.tcfg.adhoc_human_prob,
+                    self.tcfg.adhoc_fcp_prob,
+                    self.tcfg.fast_ext_prob,
                 ),
                 daemon=True,
             )
@@ -774,10 +922,12 @@ class EggerTrainer:
             procs.append(proc)
 
         n_params = sum(p.numel() for p in self.model.parameters())
+        n_fast = self.tcfg.actors - n_sota
+        tot_games = n_fast * self.tcfg.ring_size + n_sota * self.tcfg.sota_ring_size
         print(
-            f"[EggerTrainer] Started {self.tcfg.actors} actors x {self.tcfg.ring_size} games "
-            f"({self.tcfg.actors * self.tcfg.ring_size} concurrent) | params={n_params:,} | "
-            f"device={self.device} | bf16={self.amp_enabled}",
+            f"[EggerTrainer] Started {n_fast} fast x {self.tcfg.ring_size} + "
+            f"{n_sota} SOTA x {self.tcfg.sota_ring_size} ({tot_games} concurrent) | "
+            f"params={n_params:,} | device={self.device} | bf16={self.amp_enabled} | human_bc={has_human}",
             flush=True,
         )
 
@@ -785,6 +935,7 @@ class EggerTrainer:
         rollout_queue: queue.Queue[list[dict[str, Any]]] = queue.Queue(maxsize=2)
         weights_lock = threading.Lock()
         stat_lock = threading.Lock()
+        tag_tracker: dict[str, list[int]] = {}
         pending_infer_sd: Optional[dict[str, torch.Tensor]] = None
         pending_opp_sd: Optional[dict[str, torch.Tensor]] = None
         stop_event = threading.Event()
@@ -856,6 +1007,21 @@ class EggerTrainer:
                     self.writer.add_scalar("perf/dec_per_sec", dec_s, self.update_step)
                     self.writer.add_scalar("perf/deals_per_sec", deal_s, self.update_step)
 
+                    if self.update_step % 10 == 0:
+                        with stat_lock:
+                            snap_tags = {k: (v[0], v[1]) for k, v in tag_tracker.items()}
+                            tag_tracker.clear()
+                        if snap_tags:
+                            parts = []
+                            for tk in sorted(snap_tags.keys()):
+                                td, tw = snap_tags[tk]
+                                if td > 0 and tk != "sp":
+                                    wr = tw / td
+                                    parts.append(f"{tk}={wr:.0%}({td})")
+                                    self.writer.add_scalar(f"online_wr/{tk}", wr, self.update_step)
+                            if parts:
+                                print(f"  [online deal_WR] " + " | ".join(parts), flush=True)
+
                     if self.update_step % self.tcfg.save_interval == 0:
                         self.save_checkpoint("latest.pt")
                     if self.update_step % 200 == 0:
@@ -863,24 +1029,50 @@ class EggerTrainer:
 
                     if self.update_step % self.tcfg.eval_interval == 0:
                         with stream_ctx:
-                            b_g, b_d = self.quick_eval(
-                                "base5", num_seeds=3, use_ema=True, q_blend=self.tcfg.eval_q_blend
-                            )
                             dz_g, dz_d = self.quick_eval(
-                                "danzero", num_seeds=10, use_ema=True, q_blend=self.tcfg.eval_q_blend
+                                "danzero", num_seeds=6, use_ema=True, q_blend=self.tcfg.eval_q_blend
                             )
+                            h2_g = h2_d = h1_g = h1_d = 0.5
+                            if self.human_model is not None:
+                                h2_g, h2_d = self.quick_eval(
+                                    "human_bc", num_seeds=6, use_ema=True, q_blend=self.tcfg.eval_q_blend
+                                )
+                                h1_g, h1_d = self.quick_eval(
+                                    "human_bc",
+                                    num_seeds=6,
+                                    use_ema=True,
+                                    q_blend=self.tcfg.eval_q_blend,
+                                    adhoc_partner="human_bc",
+                                )
+                            dk_g = dk_d = 0.5
+                            if self.tcfg.eval_danks:
+                                dk_g, dk_d = self.quick_eval(
+                                    "danks_v3pro", num_seeds=2, use_ema=True, q_blend=self.tcfg.eval_q_blend
+                                )
                             if learn_stream is not None:
                                 learn_stream.synchronize()
-                        print(
-                            f"  [eval EMA @ upd {self.update_step}] vs base5: game_WR={b_g:.1%} deal_WR={b_d:.1%} | "
-                            f"vs danzero: game_WR={dz_g:.1%} deal_WR={dz_d:.1%}",
-                            flush=True,
-                        )
-                        self.writer.add_scalar("eval/base5_game_wr", b_g, self.update_step)
-                        self.writer.add_scalar("eval/base5_deal_wr", b_d, self.update_step)
+                        msg_eval = f"  [eval EMA @ upd {self.update_step}] 2v2_danzero={dz_g:.0%}/{dz_d:.1%}"
+                        if self.human_model is not None:
+                            msg_eval += f" | 2v2_hbc={h2_g:.0%}/{h2_d:.1%} | 1+1_hbc={h1_g:.0%}/{h1_d:.1%}"
+                        if self.tcfg.eval_danks:
+                            msg_eval += f" | 2v2_danksPro={dk_g:.0%}/{dk_d:.1%}"
+                        print(msg_eval, flush=True)
                         self.writer.add_scalar("eval/danzero_game_wr", dz_g, self.update_step)
                         self.writer.add_scalar("eval/danzero_deal_wr", dz_d, self.update_step)
-                        score = dz_d + 0.05 * b_d
+                        if self.human_model is not None:
+                            self.writer.add_scalar("eval/hbc_2v2_game_wr", h2_g, self.update_step)
+                            self.writer.add_scalar("eval/hbc_2v2_deal_wr", h2_d, self.update_step)
+                            self.writer.add_scalar("eval/hbc_1v1_game_wr", h1_g, self.update_step)
+                            self.writer.add_scalar("eval/hbc_1v1_deal_wr", h1_d, self.update_step)
+                        if self.tcfg.eval_danks:
+                            self.writer.add_scalar("eval/danks_2v2_game_wr", dk_g, self.update_step)
+                            self.writer.add_scalar("eval/danks_2v2_deal_wr", dk_d, self.update_step)
+                        if self.human_model is not None and self.tcfg.eval_danks:
+                            score = 0.35 * dk_d + 0.30 * h1_d + 0.20 * h2_d + 0.15 * dz_d
+                        elif self.human_model is not None:
+                            score = 0.45 * h1_d + 0.30 * h2_d + 0.25 * dz_d
+                        else:
+                            score = dz_d
                         if score >= self.best_eval_wr:
                             self.best_eval_wr = score
                             self.save_checkpoint("best.pt")
@@ -936,12 +1128,21 @@ class EggerTrainer:
                     msg = conn.recv()
                     kind = msg[0]
                     if kind == "DATA":
-                        _, samples, d_cnt, g_cnt, ld_cnt, lw_cnt = msg
+                        _, samples, d_cnt, g_cnt, ld_cnt, lw_cnt = msg[:6]
+                        t_stats = msg[6] if len(msg) > 6 else None
                         if samples:
                             rollout.extend(samples)
                         with stat_lock:
                             self.total_deals += d_cnt
                             self.total_games += g_cnt
+                            if t_stats:
+                                for tk, tv in t_stats.items():
+                                    cur = tag_tracker.get(tk)
+                                    if cur is None:
+                                        tag_tracker[tk] = [tv[0], tv[1]]
+                                    else:
+                                        cur[0] += tv[0]
+                                        cur[1] += tv[1]
                         if ld_cnt > 0:
                             with self._league_lock:
                                 if self.league_pool and 0 <= self.active_opp_idx < len(self.league_pool):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import fields as dataclass_fields
 from typing import Any, Optional
 
 import numpy as np
@@ -12,16 +13,19 @@ from guandan_rlcard.constants import CARD_RANK_INDEX
 from guandan_rlcard.game.player import GuandanPlayer
 
 from egger.encoding import (
+    ACT_DIM,
     CARD_STR_TO_IDX,
     GLOBAL_DIM,
     HistoryTracker,
     NUM_CARD_PLANES,
     NUM_CARDS_KIND,
+    analyze_hand_structure,
     card_objs_to_counts,
     cards_strs_to_counts,
+    choose_best_tribute_action,
     encode_observation,
 )
-from egger.model import EggerZeroNet, ModelConfig
+from egger.model import EggerZeroNet, ModelConfig, expand_state_dict_compat
 from egger.search import SearchConfig, belief_is_search
 
 
@@ -35,11 +39,17 @@ def load_egger_model(
     if dev.type == "cuda":
         torch.set_float32_matmul_precision("high")
     ckpt = torch.load(ckpt_path, map_location=dev, weights_only=False)
-    mcfg_dict = ckpt.get("model_config", {})
-    mcfg = ModelConfig(**mcfg_dict) if mcfg_dict else ModelConfig()
+    mcfg_dict = dict(ckpt.get("model_config", {}))
+    valid_keys = {f.name for f in dataclass_fields(ModelConfig)}
+    mcfg_clean = {k: v for k, v in mcfg_dict.items() if k in valid_keys}
+    # Always build with current v3 input dimensions and expand older v1/v2 weights losslessly
+    mcfg_clean["num_card_planes"] = NUM_CARD_PLANES
+    mcfg_clean["global_dim"] = GLOBAL_DIM
+    mcfg_clean["act_dim"] = ACT_DIM
+    mcfg = ModelConfig(**mcfg_clean)
     model = EggerZeroNet(mcfg).to(dev)
     sd = ckpt["ref_state_dict"] if (use_ema and "ref_state_dict" in ckpt) else ckpt["model_state_dict"]
-    model.load_state_dict(sd)
+    model.load_state_dict(expand_state_dict_compat(model, sd))
     model.eval()
     if bf16_weights and dev.type == "cuda":
         model.to_inference_bf16()
@@ -87,6 +97,7 @@ class EggerZeroAgent(GuandanPlayer):
         self.rng = np.random.default_rng(int(np_random.randint(0, 2**31 - 1)))
         self._game_ref: Any = None
         self._cur_rank_hint: int = 0
+        self._prev_deal_result: list[int] | None = None
 
     def attach_game(self, game: Any) -> None:
         self._game_ref = game
@@ -95,39 +106,51 @@ class EggerZeroAgent(GuandanPlayer):
         super().reset()
 
     def on_episode_end(self, deal_summary, winner_team) -> None:
-        # Reset history tracker before GuandanGame.rank_update starts the next deal's tribute
+        # Save finish order for public resist/tribute inference, then reset tracker
+        res = deal_summary.get("result") if isinstance(deal_summary, dict) else None
+        self._prev_deal_result = list(res) if res else None
         self.tracker.reset()
 
     def tribute_act(self, actionLists, rank):
+        cur_rank = CARD_RANK_INDEX[rank]
+        self._cur_rank_hint = cur_rank
         if len(actionLists) == 1:
             act = actionLists[0]
         else:
-            act = sorted(actionLists, key=lambda a: a[2][0])[0]
+            hand_cnt = cards_strs_to_counts(self.current_hand_str)
+            act = choose_best_tribute_action(actionLists, hand_cnt, cur_rank)
         self.execute_tribute(act)
-        cur_rank = CARD_RANK_INDEX[rank]
-        self._cur_rank_hint = cur_rank
-        self.tracker.record_tribute(self.player_id, -1, act[2][0], cur_rank, is_back=False)
+        receiver = -1
+        if self._prev_deal_result and len(self._prev_deal_result) == 4:
+            if ((self._prev_deal_result[-1] + self._prev_deal_result[-2]) & 1) != 0:
+                receiver = int(self._prev_deal_result[0])
+        self.tracker.record_tribute(self.player_id, receiver, act[2][0], cur_rank, is_back=False)
         return act
 
     @torch.inference_mode()
     def back_act(self, actionLists, rank, tribute_result):
+        cur_rank = CARD_RANK_INDEX[rank]
+        self._cur_rank_hint = cur_rank
+        my_payer = -1
+        for payer, receiver, card_str in tribute_result:
+            self.tracker.record_tribute(int(payer), int(receiver), card_str, cur_rank, is_back=False)
+            if int(receiver) == self.player_id:
+                my_payer = int(payer)
+
         if len(actionLists) == 1:
             act = actionLists[0]
             self.execute_back(act)
-            cur_rank = CARD_RANK_INDEX[rank]
-            self.tracker.record_tribute(self.player_id, -1, act[2][0], cur_rank, is_back=True)
+            self.tracker.record_tribute(self.player_id, my_payer, act[2][0], cur_rank, is_back=True)
             return act
 
         # Value-guided return tribute: score resulting 27-card hand with v_local_head
-        cur_rank = CARD_RANK_INDEX[rank]
-        self._cur_rank_hint = cur_rank
         base_hand = cards_strs_to_counts(self.current_hand_str)
         K = len(actionLists)
         planes = np.zeros((K, NUM_CARD_PLANES, NUM_CARDS_KIND), dtype=np.float32)
         gf = np.zeros((K, GLOBAL_DIM), dtype=np.float32)
         wc_idx = 1 * 13 + cur_rank
 
-        # Fill basic leading-state global context
+        # Fill post-tribute state global context (tribute receiver does NOT lead)
         my_team = self.player_id & 1
         if self._game_ref is not None:
             r0 = min(int(self._game_ref.team0_rank), 12)
@@ -147,8 +170,8 @@ class EggerZeroAgent(GuandanPlayer):
         gf[:, 40] = 1.0 if my_r >= 12 else 0.0
         gf[:, 41] = 1.0 if opp_r >= 12 else 0.0
         gf[:, 42:46] = 1.0  # 27/27 cards each
-        gf[:, 63] = 1.0  # is_leading
-        gf[:, 68] = 1.0  # leading-state greater_combo=PASS one-hot
+        gf[:, 63] = 0.0  # tribute receiver never leads ply 0
+        gf[:, 68] = 1.0  # no greater action yet
 
         for i, a in enumerate(actionLists):
             c_idx = CARD_STR_TO_IDX[a[2][0]]
@@ -162,9 +185,18 @@ class EggerZeroAgent(GuandanPlayer):
             for s_i in range(4):
                 planes[i, 9, s_i * 13 + cur_rank] = 1.0
             planes[i, 10, wc_idx] = 1.0
+            known_o = self.tracker.known_cards_for(self.player_id, unseen_other=unseen)
+            planes[i, 11:14] = known_o.astype(np.float32) * 0.5
+            st = analyze_hand_structure(h, cur_rank)
             gf[i, 81] = h[wc_idx] * 0.5
             gf[i, 82] = unseen[wc_idx] * 0.5
             gf[i, 87] = 1.0  # received_tribute
+            gf[i, 88] = float(st[0]) / 12.0
+            gf[i, 89] = float(st[1])
+            gf[i, 90] = float(st[6]) / 6.0
+            gf[i, 93] = float(known_o[0].sum()) * 0.5
+            gf[i, 94] = float(known_o[1].sum()) * 0.5
+            gf[i, 95] = float(known_o[2].sum()) * 0.5
 
         bf16_w = bool(getattr(self.model, "_bf16_weights", False))
         f_dtype = torch.bfloat16 if bf16_w else torch.float32
@@ -185,11 +217,7 @@ class EggerZeroAgent(GuandanPlayer):
         best_idx = int(torch.argmax(v_loc).item())
         act = actionLists[best_idx]
         self.execute_back(act)
-        for payer, receiver, _ in tribute_result:
-            if receiver == self.player_id:
-                self.tracker.received_tribute[receiver] = 1.0
-                self.tracker.record_tribute(self.player_id, payer, act[2][0], cur_rank, is_back=True)
-                break
+        self.tracker.record_tribute(self.player_id, my_payer, act[2][0], cur_rank, is_back=True)
         return act
 
     @torch.inference_mode()
@@ -201,6 +229,7 @@ class EggerZeroAgent(GuandanPlayer):
         cur_rank = int(state["rank_list"][state["play_team"]])
         self._cur_rank_hint = cur_rank
         self.tracker.sync_from_state(state, cur_rank)
+        self.tracker.apply_prev_deal_public_info(self._prev_deal_result, state, self.player_id)
 
         if len(actions) == 1:
             chosen_idx = 0

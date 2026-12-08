@@ -3,6 +3,9 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
+*.pyd
+*.dll
+*.dylib
 *.egg-info/
 .eggs/
 build/
@@ -31,8 +34,12 @@ weights/
 *.onnx
 *.tfevents*
 
-# Optional local third-party baselines (not tracked as submodules)
+# Optional local third-party baselines & datasets (not tracked as submodules)
 third_party/fabledan/
+third_party/DanKS/
+third_party/DanKS-Train/
+third_party/DanLM/
+data/
 
 # OS & editor files
 .DS_Store

@@ -265,6 +265,7 @@ class LocalTorchBackend:
                 belief_logits, _ = self.model.predict_belief(
                     st_out["state_ctx"], st_out["per_card_ctx"], seat_alive_mask=seat_alive_mask
                 )
+                p_nll, p_cnt = self.model.compute_partner_ntp_nll(hd, hc, hl)
         else:
             st_out = self.model.encode_local_state(cp, gf, hd, hc, hl)
             logits, q_vals = self.model.score_actions(
@@ -274,6 +275,7 @@ class LocalTorchBackend:
             belief_logits, _ = self.model.predict_belief(
                 st_out["state_ctx"], st_out["per_card_ctx"], seat_alive_mask=seat_alive_mask
             )
+            p_nll, p_cnt = self.model.compute_partner_ntp_nll(hd, hc, hl)
 
         raw_lp = F.log_softmax(logits.float(), dim=0)
         if q_blend > 0.0:
@@ -283,7 +285,8 @@ class LocalTorchBackend:
         blended_probs = torch.exp(blended_lp).cpu().numpy()
         blended_lp_np = blended_lp.cpu().numpy()
         belief_probs = F.softmax(belief_logits[0].float(), dim=-1).cpu().numpy()
-        return blended_probs, blended_lp_np, belief_probs
+        p_ntp = (float(p_nll[0].item()), int(p_cnt[0].item()))
+        return blended_probs, blended_lp_np, belief_probs, p_ntp
 
     @torch.inference_mode()
     def rollout_policy_scores(

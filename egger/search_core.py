@@ -22,13 +22,20 @@ from guandan_rlcard.constants import (
 
 from egger.encoding import (
     CARD_STR_TO_IDX,
+    COMBO_TO_ID,
     IDX_TO_CARD_STR,
     LEVEL_ORDER_TABLE,
     RANKS,
     HistoryTracker,
     card_objs_to_counts,
     encode_observation,
+    level_power,
 )
+
+try:
+    from egger import _native_fast as _NATIVE_FAST
+except ImportError:
+    _NATIVE_FAST = None
 
 # Precomputed card comparison tables for all 13 level ranks (0='2' .. 12='A')
 _CARD_VALUES_BY_LEVEL: tuple[dict[str, int], ...] = tuple(
@@ -88,15 +95,25 @@ MAX_BOMB_SIZE = 10
 class SearchConfig:
     num_worlds: int = 20
     endgame_worlds: int = 32
-    top_m: int = 6
+    top_m: int = 8
     depth: int = 4
     endgame_depth: int = 24
     endgame_unseen_thresh: int = 36
+    exact_endgame_unseen_thresh: int = 16
+    exact_endgame_2p_unseen_thresh: int = 20
+    exact_endgame_max_nodes: int = 80000
+    exact_endgame_max_depth: int = 128
     skip_prob_thresh: float = 0.88
     prior_weight: float = 0.12
     q_blend: float = 0.5
     opp_temp: float = 1.0
     opp_top_k: int = 4
+    partner_temp_min: float = 0.20
+    partner_temp_max: float = 1.15
+    partner_top_k: int = 5
+    partner_nll_low: float = 0.85
+    partner_nll_high: float = 1.65
+    risk_aversion_max: float = 0.15
     sinkhorn_iters: int = 10
 
 
@@ -555,22 +572,49 @@ def sample_consistent_worlds(
     num_worlds: int,
     rng: np.random.Generator,
     sinkhorn_iters: int = 10,
+    known_cards: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Sample K exact (K, 3, 54) int32 hands matching unseen_counts and seat_counts."""
+    """Sample K exact (K, 3, 54) int32 hands matching unseen_counts, seat_counts, and hard known_cards."""
     unseen = np.asarray(unseen_counts, dtype=np.int32)
     quotas_init = np.asarray(seat_counts, dtype=np.int32)
     assert int(unseen.sum()) == int(quotas_init.sum()), (
         f"Unseen sum {unseen.sum()} != seat_counts sum {quotas_init.sum()}"
     )
 
+    pinned: np.ndarray | None = None
+    rem_unseen = unseen
+    rem_quotas = quotas_init
+    if known_cards is not None and int(np.asarray(known_cards).sum()) > 0:
+        pinned = np.clip(np.asarray(known_cards, dtype=np.int32), 0, 2).copy()
+        # Defensive clamp: per-card <= unseen, per-seat <= quotas_init
+        for c_idx in np.flatnonzero(pinned.sum(axis=0) > unseen):
+            avail = int(unseen[c_idx])
+            for s in range(3):
+                take = min(int(pinned[s, c_idx]), avail)
+                pinned[s, c_idx] = take
+                avail -= take
+        for s in range(3):
+            over = int(pinned[s].sum()) - int(quotas_init[s])
+            if over > 0:
+                for c_idx in np.flatnonzero(pinned[s] > 0):
+                    drop = min(int(pinned[s, c_idx]), over)
+                    pinned[s, c_idx] -= drop
+                    over -= drop
+                    if over <= 0:
+                        break
+        rem_unseen = unseen - pinned.sum(axis=0)
+        rem_quotas = quotas_init - pinned.sum(axis=1)
+        if int(rem_unseen.sum()) == 0:
+            return np.broadcast_to(pinned[None, :, :], (num_worlds, 3, 54)).copy()
+
     # Sinkhorn / IPF scaling to respect both card-copy marginals and seat-card-count marginals
-    w = np.where(unseen[:, None] > 0, np.maximum(belief_probs.astype(np.float64), 1e-4), 0.0)
+    w = np.where(rem_unseen[:, None] > 0, np.maximum(belief_probs.astype(np.float64), 1e-4), 0.0)
     for s in range(3):
-        if quotas_init[s] == 0:
+        if rem_quotas[s] == 0:
             w[:, s] = 0.0
 
-    unseen_f = unseen.astype(np.float64)
-    quotas_f = quotas_init.astype(np.float64)
+    unseen_f = rem_unseen.astype(np.float64)
+    quotas_f = rem_quotas.astype(np.float64)
     for _ in range(sinkhorn_iters):
         r_sum = w.sum(axis=1, keepdims=True)
         w = np.where(r_sum > 0, w * (unseen_f[:, None] / np.maximum(r_sum, 1e-12)), 0.0)
@@ -578,15 +622,15 @@ def sample_consistent_worlds(
         w = np.where(c_sum > 0, w * (quotas_f[None, :] / np.maximum(c_sum, 1e-12)), 0.0)
 
     active_cards = [
-        (c, int(unseen[c]), float(w[c, 0]), float(w[c, 1]), float(w[c, 2]))
+        (c, int(rem_unseen[c]), float(w[c, 0]), float(w[c, 1]), float(w[c, 2]))
         for c in _POWER_SORTED_CARDS_BY_LEVEL[cur_rank]
-        if unseen[c] > 0
+        if rem_unseen[c] > 0
     ]
 
-    q0_init = int(quotas_init[0])
-    q1_init = int(quotas_init[1])
-    q2_init = int(quotas_init[2])
-    rand_u = rng.random((num_worlds, int(unseen.sum())))
+    q0_init = int(rem_quotas[0])
+    q1_init = int(rem_quotas[1])
+    q2_init = int(rem_quotas[2])
+    rand_u = rng.random((num_worlds, int(rem_unseen.sum())))
 
     worlds = np.zeros((num_worlds, 3, 54), dtype=np.int32)
     for k in range(num_worlds):
@@ -623,6 +667,8 @@ def sample_consistent_worlds(
                     s = 1
                     r1 -= 1
                 wk[s, c] += 1
+    if pinned is not None:
+        worlds += pinned[None, :, :]
     return worlds
 
 
@@ -979,14 +1025,68 @@ def _terminal_reward_for_team(
     return r if winner_team == my_team else -r
 
 
+def compute_asset_safe_mask(
+    actions: list[list[Any]],
+    action_feats: np.ndarray,
+) -> np.ndarray:
+    """Return bool mask [A] removing strictly Pareto-dominated asset-wasting normal plays.
+
+    A normal (non-PASS, non-Bomb, non-SF, non-immediate-win) play is masked ONLY when an
+    exact identical `(combo, key_rank, n_cards)` zero-cost legal alternative exists that
+    does NOT waste a wildcard or break a Bomb/StraightFlush AND achieves equal or better
+    residual `min_steps`.
+    """
+    A = len(actions)
+    safe = np.ones((A,), dtype=np.bool_)
+    if A <= 1 or action_feats.shape[1] < 167:
+        return safe
+
+    groups: dict[tuple[str, str, int], list[tuple[int, int, float]]] = {}
+    for i, act in enumerate(actions):
+        combo = act[0]
+        if combo in ("PASS", "Bomb", "StraightFlush"):
+            continue
+        if action_feats[i, 125] > 0.5:  # immediate win
+            continue
+        wc_used = int(round(float(action_feats[i, 124]) * 2.0))
+        breaks_bomb = 1 if action_feats[i, 130] > 0.5 else 0
+        breaks_sf = 1 if action_feats[i, 166] > 0.5 else 0
+        cost = breaks_sf * 4 + breaks_bomb * 4 + wc_used * 2
+        rem_steps = float(action_feats[i, 164]) * 12.0
+        gkey = (combo, str(act[1]), len(act[2]))
+        groups.setdefault(gkey, []).append((i, cost, rem_steps))
+
+    for items in groups.values():
+        if len(items) <= 1:
+            continue
+        best_zero_steps = 1e9
+        has_zero = False
+        for _, cost, rsteps in items:
+            if cost == 0:
+                has_zero = True
+                if rsteps < best_zero_steps:
+                    best_zero_steps = rsteps
+        if has_zero:
+            for idx_a, cost, rsteps in items:
+                if cost > 0 and rsteps >= best_zero_steps - 0.1:
+                    safe[idx_a] = False
+
+    if not safe.any():
+        safe[:] = True
+    return safe
+
+
 def _select_actions_from_scores(
     lp_np: np.ndarray,
     act_lens: list[int],
-    is_opp: list[bool],
+    seat_roles: list[int],
+    partner_temp: float,
+    partner_top_k: int,
     opp_temp: float,
     opp_top_k: int,
     rng: np.random.Generator,
 ) -> list[int]:
+    """Select rollout actions: seat_role 0=self (greedy), 1=partner (adaptive), 2=opp (stochastic)."""
     out_idx: list[int] = []
     off = 0
     for i, n_a in enumerate(act_lens):
@@ -994,28 +1094,118 @@ def _select_actions_from_scores(
         off += n_a
         if n_a <= 1:
             out_idx.append(0)
-        elif is_opp[i] and opp_temp > 0.0:
-            k = opp_top_k if opp_top_k < n_a else n_a
-            top_k = np.argpartition(sub_lp, -k)[-k:]
-            vals = sub_lp[top_k] / opp_temp
-            vals = vals - vals.max()
-            p = np.exp(vals)
-            p /= p.sum()
-            out_idx.append(int(top_k[int(rng.choice(k, p=p))]))
+            continue
+        role = seat_roles[i]
+        if role == 2 and opp_temp > 0.0:
+            temp, topk = opp_temp, opp_top_k
+        elif role == 1 and partner_temp > 0.0:
+            temp, topk = partner_temp, partner_top_k
         else:
             out_idx.append(int(np.argmax(sub_lp)))
+            continue
+        k = topk if topk < n_a else n_a
+        top_k = np.argpartition(sub_lp, -k)[-k:]
+        vals = sub_lp[top_k] / temp
+        vals = vals - vals.max()
+        p = np.exp(vals)
+        p /= p.sum()
+        out_idx.append(int(top_k[int(rng.choice(k, p=p))]))
     return out_idx
 
 
-def belief_is_search_with_backend(
-    backend: SearchInferenceBackend,
+def _solve_exact_endgame_branches(
+    branches: list[dict[str, Any]],
+    cur_rank: int,
+    my_team: int,
+    declarer_team: int,
+    declarer_rank: int,
+    max_nodes: int,
+    max_depth: int,
+) -> int:
+    """Invoke C++17 exact Alpha-Beta solver on non-terminal post-root branches (world-sorted for TT sharing)."""
+    if _NATIVE_FAST is None:
+        return 0
+    pending = [br for br in branches if not br["done"]]
+    if not pending:
+        return 0
+    # Group by world index k so adjacent branches share the 262k-entry Zobrist TT!
+    pending.sort(key=lambda b: b["k"])
+    N = len(pending)
+    hands_arr = np.empty((N, 4, 54), dtype=np.int32)
+    cur_players = np.empty((N,), dtype=np.int32)
+    greater_pids = np.empty((N,), dtype=np.int32)
+    greater_types = np.zeros((N,), dtype=np.int32)
+    greater_keys = np.zeros((N,), dtype=np.int32)
+    greater_lens = np.zeros((N,), dtype=np.int32)
+    out_flags = np.empty((N, 4), dtype=np.int32)
+    real_outs = np.empty((N, 4), dtype=np.int32)
+    results_arr = np.full((N, 4), -1, dtype=np.int32)
+    win_counts = np.empty((N,), dtype=np.int32)
+    world_ids = np.empty((N,), dtype=np.int32)
+
+    for i, br in enumerate(pending):
+        wg: FastSearchGame = br["game"]
+        for p in range(4):
+            hands_arr[i, p] = wg.hands_cnt[p]
+            out_flags[i, p] = 1 if wg.out_flag[p] else 0
+            real_outs[i, p] = 1 if wg.real_out[p] else 0
+        cur_players[i] = wg.current_player
+        gpid = wg.greater_pid
+        greater_pids[i] = gpid
+        if gpid >= 0 and wg.greater_act and wg.greater_act[0] != "PASS":
+            gtype_str = wg.greater_act[0]
+            greater_types[i] = COMBO_TO_ID.get(gtype_str, 0)
+            greater_keys[i] = level_power(wg.greater_act[1], cur_rank, gtype_str)
+            greater_lens[i] = len(wg.greater_act[2])
+        wc = len(wg.result)
+        win_counts[i] = wc
+        for j in range(wc):
+            results_arr[i, j] = wg.result[j]
+        world_ids[i] = br["k"]
+
+    solved_arr, vals_arr = _NATIVE_FAST.solve_endgame_batch(
+        hands_arr,
+        int(cur_rank),
+        cur_players,
+        greater_pids,
+        greater_types,
+        greater_keys,
+        greater_lens,
+        out_flags,
+        real_outs,
+        results_arr,
+        win_counts,
+        world_ids,
+        int(my_team),
+        int(declarer_team),
+        int(declarer_rank),
+        int(max_nodes),
+        int(max_depth),
+    )
+    n_solved = 0
+    for br, is_sol, ex_val in zip(pending, solved_arr, vals_arr):
+        if bool(is_sol):
+            br["done"] = True
+            br["val"] = float(ex_val)
+            n_solved += 1
+    return n_solved
+
+
+def belief_is_search_gen(
     game: Any,
     state: dict[str, Any],
     tracker: HistoryTracker,
     cfg: SearchConfig,
     rng: np.random.Generator,
-) -> int:
-    """Zero-torch Belief-Guided Imperfect-Information Search using any inference backend."""
+):
+    """Coroutine/generator form of System-2 Partner-Adaptive Belief-Guided IS-Search + Exact Endgame.
+
+    Yields inference requests:
+      - ("ROOT", enc_root, q_blend) -> expects (blended_probs, blended_lp_np, belief_probs[, (p_nll, p_cnt)])
+      - ("POLICY", active_items, unique_hists, hist_group_idx, q_blend) -> expects (scores_np, act_lens)
+      - ("LEAVES", leaf_items, leaf_unique_hists, leaf_hist_group_idx) -> expects leaf_vals
+    Returns the chosen action index via StopIteration.value.
+    """
     actions = state["actions"]
     A = len(actions)
     if A <= 1:
@@ -1030,17 +1220,65 @@ def belief_is_search_with_backend(
     hand_cnt = card_objs_to_counts(game.players[self_pid].current_hand)
     enc_root = encode_observation(state, tracker, my_hand_counts=hand_cnt)
 
-    # 1. Root blueprint forward pass + belief prediction
-    blended_probs, blended_lp_np, belief_probs = backend.root_policy_and_belief(
-        enc_root, cfg.q_blend
+    # 1. Root blueprint forward pass + belief prediction + online partner NTP divergence
+    root_resp = yield ("ROOT", enc_root, cfg.q_blend)
+    if len(root_resp) >= 4:
+        blended_probs, blended_lp_np, belief_probs, p_ntp = root_resp
+        partner_nll, partner_cnt = float(p_ntp[0]), int(p_ntp[1])
+    else:
+        blended_probs, blended_lp_np, belief_probs = root_resp
+        partner_nll, partner_cnt = 0.0, 0
+
+    # Asset Pareto safe mask: eliminate strictly dominated wildcard/bomb/SF-wasting duplicates
+    safe_mask = compute_asset_safe_mask(actions, enc_root["action_feats"])
+    safe_probs = np.where(safe_mask, blended_probs, -1.0)
+    top1_idx = int(np.argmax(safe_probs))
+
+    unseen_int = np.rint(enc_root["unseen_other"]).astype(np.int32)
+    total_unseen = int(unseen_int.sum())
+    num_left = state["num_cards_left"]
+    seat_counts = (
+        int(num_left[(self_pid + 1) & 3]),
+        int(num_left[(self_pid + 2) & 3]),
+        int(num_left[(self_pid + 3) & 3]),
     )
-    top1_idx = int(np.argmax(blended_probs))
-    if blended_probs[top1_idx] >= cfg.skip_prob_thresh:
+    n_active_players = sum(1 for x in num_left if int(x) > 0)
+    exact_thresh = (
+        cfg.exact_endgame_2p_unseen_thresh
+        if n_active_players <= 2
+        else cfg.exact_endgame_unseen_thresh
+    )
+    use_exact_endgame = (_NATIVE_FAST is not None) and (0 < total_unseen <= exact_thresh)
+
+    eff_skip_thresh = 0.985 if use_exact_endgame else cfg.skip_prob_thresh
+    if blended_probs[top1_idx] >= eff_skip_thresh:
         return top1_idx
 
-    # 2. Candidate pruning: top-M by blended policy + PASS (if legal) + best Bomb/SF
-    order = np.argsort(-blended_probs)
-    cand_set: list[int] = list(order[: min(cfg.top_m, A)].tolist())
+    if total_unseen == 0 or sum(seat_counts) != total_unseen:
+        return top1_idx
+
+    # 2. Candidate pruning with strategic deduplication (avoid wasting top-M on suit-identical plays!)
+    af_root = enc_root["action_feats"]
+    order = np.argsort(-safe_probs)
+    cand_set: list[int] = []
+    seen_sigs: set[tuple[Any, ...]] = set()
+    for idx_a in order.tolist():
+        if not safe_mask[idx_a]:
+            continue
+        act = actions[idx_a]
+        wc_u = int(round(float(af_root[idx_a, 124]) * 2.0))
+        brk_b = 1 if af_root[idx_a, 130] > 0.5 else 0
+        brk_sf = 1 if (af_root.shape[1] >= 167 and af_root[idx_a, 166] > 0.5) else 0
+        sig = (act[0], act[1], 0 if act[0] == "PASS" else len(act[2]), wc_u, brk_b, brk_sf)
+        if sig in seen_sigs:
+            continue
+        seen_sigs.add(sig)
+        cand_set.append(idx_a)
+        if len(cand_set) >= min(cfg.top_m, A):
+            break
+    if not cand_set:
+        cand_set.append(top1_idx)
+
     for idx_a, act in enumerate(actions):
         if act[0] == "PASS" and idx_a not in cand_set:
             cand_set.append(idx_a)
@@ -1054,23 +1292,32 @@ def belief_is_search_with_backend(
     if best_bomb >= 0 and best_bomb not in cand_set:
         cand_set.append(best_bomb)
 
-    # 3. Sample K consistent hidden-card worlds
-    unseen_int = np.rint(enc_root["unseen_other"]).astype(np.int32)
-    total_unseen = int(unseen_int.sum())
-    num_left = state["num_cards_left"]
-    seat_counts = (
-        int(num_left[(self_pid + 1) & 3]),
-        int(num_left[(self_pid + 2) & 3]),
-        int(num_left[(self_pid + 3) & 3]),
-    )
-    if total_unseen == 0 or sum(seat_counts) != total_unseen:
-        return top1_idx
+    # Online Partner-Adaptive Rollout Temperature & Risk Aversion
+    prior_alpha = 0.35
+    if partner_cnt >= 2:
+        denom = max(1e-6, cfg.partner_nll_high - cfg.partner_nll_low)
+        raw_alpha = float(np.clip((partner_nll - cfg.partner_nll_low) / denom, 0.0, 1.0))
+        w_obs = min(1.0, partner_cnt / 5.0)
+        partner_alpha = (1.0 - w_obs) * prior_alpha + w_obs * raw_alpha
+    else:
+        partner_alpha = prior_alpha
+    partner_temp = cfg.partner_temp_min + partner_alpha * (cfg.partner_temp_max - cfg.partner_temp_min)
+    risk_coef = partner_alpha * cfg.risk_aversion_max
 
+    # 3. Sample K consistent hidden-card worlds with hard known-tribute card pinning
     is_endgame = total_unseen <= cfg.endgame_unseen_thresh
     K = cfg.endgame_worlds if is_endgame else cfg.num_worlds
     depth = cfg.endgame_depth if is_endgame else cfg.depth
+    known_other = enc_root.get("known_other")
     worlds = sample_consistent_worlds(
-        belief_probs, unseen_int, seat_counts, cur_rank, K, rng, cfg.sinkhorn_iters
+        belief_probs,
+        unseen_int,
+        seat_counts,
+        cur_rank,
+        K,
+        rng,
+        cfg.sinkhorn_iters,
+        known_cards=known_other,
     )
 
     # Compute root consec_pass once & reuse live self playable_actions with 108-bit masks
@@ -1098,7 +1345,6 @@ def belief_is_search_with_backend(
     ]
 
     # 4. Expand M candidates x K worlds = M*K branches
-    # Track exact history signature IDs so identical histories skip duplicate Transformer runs!
     branches: list[dict[str, Any]] = []
     for m_i, act_idx in enumerate(cand_set):
         root_act = actions[act_idx]
@@ -1108,7 +1354,6 @@ def belief_is_search_with_backend(
         is_out_root = (
             root_act[0] != "PASS" and len(root_act[2]) == base_games[0].hand_lens[self_pid]
         )
-        # Pre-build post-root HistoryTracker ONCE per candidate m (identical across all K worlds!)
         cand_tracker = tracker.clone()
         cand_tracker.record_ply(self_pid, root_act, cur_rank, is_lead_root, is_out_root)
         cand_sig = (m_i,)
@@ -1118,6 +1363,7 @@ def belief_is_search_with_backend(
             wg.step(root_act)
             br = {
                 "m": m_i,
+                "k": k,
                 "game": wg,
                 "tracker": cand_tracker.clone(),
                 "sig": cand_sig,
@@ -1131,7 +1377,6 @@ def belief_is_search_with_backend(
                 )
             branches.append(br)
 
-    # 5. Batched zero-cheating local-policy rollouts for depth - 1 plies
     def _advance_empty(br: dict[str, Any]) -> None:
         wg: FastSearchGame = br["game"]
         while not br["done"]:
@@ -1144,104 +1389,137 @@ def belief_is_search_with_backend(
                     wg.result, wg.winner_team, my_team, declarer_team, declarer_rank
                 )
 
-    for _ply in range(max(0, depth - 1)):
-        active_items: list[dict[str, Any]] = []
-        active_brs: list[dict[str, Any]] = []
-        active_acts: list[list[Any]] = []
-        active_is_opp: list[bool] = []
-        unique_hists: list[tuple[np.ndarray, np.ndarray]] = []
-        hist_group_idx: list[int] = []
-        hist_key_to_id: dict[tuple[Any, int], int] = {}
-
+    # 4b. Exact C++17 Double-Dummy Alpha-Beta Endgame Solver (zero-mistake endgame!)
+    if use_exact_endgame:
         for br in branches:
-            if br["done"]:
-                continue
-            _advance_empty(br)
-            if br["done"]:
-                continue
-            wg: FastSearchGame = br["game"]
-            p_turn = wg.current_player
-            acts_list = wg.legal_actions(p_turn)
-            if len(acts_list) == 1:
-                act = acts_list[0]
-                is_lead = wg.greater_pid < 0 or wg.greater_pid == p_turn
-                is_out = act[0] != "PASS" and len(act[2]) == wg.hand_lens[p_turn]
-                br["tracker"].record_ply(p_turn, act, cur_rank, is_lead, is_out)
-                br["sig"] = (
-                    br["sig"],
-                    p_turn,
-                    act[0],
-                    act[1],
-                    () if act[0] == "PASS" else tuple(act[2]),
-                )
-                wg.step(act)
-                if wg.deal_over:
-                    br["done"] = True
-                    br["val"] = _terminal_reward_for_team(
-                        wg.result, wg.winner_team, my_team, declarer_team, declarer_rank
-                    )
-                continue
+            if not br["done"]:
+                _advance_empty(br)
+        _solve_exact_endgame_branches(
+            branches=branches,
+            cur_rank=cur_rank,
+            my_team=my_team,
+            declarer_team=declarer_team,
+            declarer_rank=declarer_rank,
+            max_nodes=cfg.exact_endgame_max_nodes,
+            max_depth=cfg.exact_endgame_max_depth,
+        )
 
-            hkey = (br["sig"], p_turn)
-            gid = hist_key_to_id.get(hkey, -1)
-            obs_state = wg.build_obs_state(p_turn, acts_list)
-            hc_turn = wg.hands_cnt[p_turn].astype(np.float32)
-            if gid < 0:
-                enc_turn = encode_observation(
-                    obs_state,
-                    br["tracker"],
-                    my_hand_counts=hc_turn,
-                    consec_pass=wg.consec_pass,
-                    skip_history=False,
-                )
-                gid = len(unique_hists)
-                hist_key_to_id[hkey] = gid
-                unique_hists.append((enc_turn["hist_disc"], enc_turn["hist_cont"]))
-            else:
-                enc_turn = encode_observation(
-                    obs_state,
-                    br["tracker"],
-                    my_hand_counts=hc_turn,
-                    consec_pass=wg.consec_pass,
-                    skip_history=True,
-                )
+    # 5. Batched zero-cheating partner-adaptive local-policy rollouts for depth - 1 plies
+    if not all(br["done"] for br in branches):
+        for _ply in range(max(0, depth - 1)):
+            active_items: list[dict[str, Any]] = []
+            active_brs: list[dict[str, Any]] = []
+            active_acts: list[list[Any]] = []
+            active_roles: list[int] = []
+            unique_hists: list[tuple[np.ndarray, np.ndarray]] = []
+            hist_group_idx: list[int] = []
+            hist_key_to_id: dict[tuple[Any, int], int] = {}
 
-            hist_group_idx.append(gid)
-            active_items.append(enc_turn)
-            active_brs.append(br)
-            active_acts.append(acts_list)
-            active_is_opp.append((p_turn & 1) != my_team)
-
-        if active_items:
-            scores_np, act_lens = backend.rollout_policy_scores(
-                active_items, unique_hists, hist_group_idx, cfg.q_blend
-            )
-            chosen_indices = _select_actions_from_scores(
-                scores_np, act_lens, active_is_opp, cfg.opp_temp, cfg.opp_top_k, rng
-            )
-            for br, acts_list, c_idx in zip(active_brs, active_acts, chosen_indices):
-                wg = br["game"]
+            for br in branches:
+                if br["done"]:
+                    continue
+                _advance_empty(br)
+                if br["done"]:
+                    continue
+                wg: FastSearchGame = br["game"]
                 p_turn = wg.current_player
-                act = acts_list[c_idx]
-                is_lead = wg.greater_pid < 0 or wg.greater_pid == p_turn
-                is_out = act[0] != "PASS" and len(act[2]) == wg.hand_lens[p_turn]
-                br["tracker"].record_ply(p_turn, act, cur_rank, is_lead, is_out)
-                br["sig"] = (
-                    br["sig"],
-                    p_turn,
-                    act[0],
-                    act[1],
-                    () if act[0] == "PASS" else tuple(act[2]),
-                )
-                wg.step(act)
-                if wg.deal_over:
-                    br["done"] = True
-                    br["val"] = _terminal_reward_for_team(
-                        wg.result, wg.winner_team, my_team, declarer_team, declarer_rank
+                acts_list = wg.legal_actions(p_turn)
+                if len(acts_list) == 1:
+                    act = acts_list[0]
+                    is_lead = wg.greater_pid < 0 or wg.greater_pid == p_turn
+                    is_out = act[0] != "PASS" and len(act[2]) == wg.hand_lens[p_turn]
+                    br["tracker"].record_ply(p_turn, act, cur_rank, is_lead, is_out)
+                    br["sig"] = (
+                        br["sig"],
+                        p_turn,
+                        act[0],
+                        act[1],
+                        () if act[0] == "PASS" else tuple(act[2]),
+                    )
+                    wg.step(act)
+                    if wg.deal_over:
+                        br["done"] = True
+                        br["val"] = _terminal_reward_for_team(
+                            wg.result, wg.winner_team, my_team, declarer_team, declarer_rank
+                        )
+                    continue
+
+                hkey = (br["sig"], p_turn)
+                gid = hist_key_to_id.get(hkey, -1)
+                obs_state = wg.build_obs_state(p_turn, acts_list)
+                hc_turn = wg.hands_cnt[p_turn].astype(np.float32)
+                if gid < 0:
+                    enc_turn = encode_observation(
+                        obs_state,
+                        br["tracker"],
+                        my_hand_counts=hc_turn,
+                        consec_pass=wg.consec_pass,
+                        skip_history=False,
+                    )
+                    gid = len(unique_hists)
+                    hist_key_to_id[hkey] = gid
+                    unique_hists.append((enc_turn["hist_disc"], enc_turn["hist_cont"]))
+                else:
+                    enc_turn = encode_observation(
+                        obs_state,
+                        br["tracker"],
+                        my_hand_counts=hc_turn,
+                        consec_pass=wg.consec_pass,
+                        skip_history=True,
                     )
 
-        if all(br["done"] for br in branches):
-            break
+                hist_group_idx.append(gid)
+                active_items.append(enc_turn)
+                active_brs.append(br)
+                active_acts.append(acts_list)
+                if p_turn == self_pid:
+                    active_roles.append(0)
+                elif (p_turn & 1) == my_team:
+                    active_roles.append(1)
+                else:
+                    active_roles.append(2)
+
+            if active_items:
+                scores_np, act_lens = yield (
+                    "POLICY",
+                    active_items,
+                    unique_hists,
+                    hist_group_idx,
+                    cfg.q_blend,
+                )
+                chosen_indices = _select_actions_from_scores(
+                    scores_np,
+                    act_lens,
+                    active_roles,
+                    partner_temp,
+                    cfg.partner_top_k,
+                    cfg.opp_temp,
+                    cfg.opp_top_k,
+                    rng,
+                )
+                for br, acts_list, c_idx in zip(active_brs, active_acts, chosen_indices):
+                    wg = br["game"]
+                    p_turn = wg.current_player
+                    act = acts_list[c_idx]
+                    is_lead = wg.greater_pid < 0 or wg.greater_pid == p_turn
+                    is_out = act[0] != "PASS" and len(act[2]) == wg.hand_lens[p_turn]
+                    br["tracker"].record_ply(p_turn, act, cur_rank, is_lead, is_out)
+                    br["sig"] = (
+                        br["sig"],
+                        p_turn,
+                        act[0],
+                        act[1],
+                        () if act[0] == "PASS" else tuple(act[2]),
+                    )
+                    wg.step(act)
+                    if wg.deal_over:
+                        br["done"] = True
+                        br["val"] = _terminal_reward_for_team(
+                            wg.result, wg.winner_team, my_team, declarer_team, declarer_rank
+                        )
+
+            if all(br["done"] for br in branches):
+                break
 
     # 6. Evaluate remaining non-terminal leaves via On-Policy Oracle Critic from active obs_pid
     leaf_items: list[dict[str, Any]] = []
@@ -1290,20 +1568,53 @@ def belief_is_search_with_backend(
         leaf_brs.append(br)
 
     if leaf_items:
-        leaf_vals = backend.eval_oracle_leaves(
-            leaf_items, leaf_unique_hists, leaf_hist_group_idx
+        leaf_vals = yield (
+            "LEAVES",
+            leaf_items,
+            leaf_unique_hists,
+            leaf_hist_group_idx,
         )
         for br, val in zip(leaf_brs, leaf_vals):
             br["val"] = float(val) * br["leaf_sign"]
 
-    # 7. Aggregate Q_search across worlds + small prior tie-breaker
-    sums = np.zeros(len(cand_set), dtype=np.float64)
+    # 7. Risk-aware aggregation across worlds + small prior tie-breaker
+    M = len(cand_set)
+    vals_mat = np.zeros((M, K), dtype=np.float64)
     for br in branches:
-        sums[br["m"]] += br["val"]
-    q_mean = sums / K
+        vals_mat[br["m"], br["k"]] = br["val"]
+    q_mean = vals_mat.mean(axis=1)
+    q_std = vals_mat.std(axis=1) if risk_coef > 0.0 else np.zeros((M,), dtype=np.float64)
+    eff_prior = cfg.prior_weight * 0.25 if use_exact_endgame else cfg.prior_weight
     scores = [
-        q_mean[m_i] + cfg.prior_weight * float(blended_lp_np[act_idx])
+        q_mean[m_i] - risk_coef * q_std[m_i] + eff_prior * float(blended_lp_np[act_idx])
         for m_i, act_idx in enumerate(cand_set)
     ]
     best_m = int(np.argmax(scores))
     return cand_set[best_m]
+
+
+def belief_is_search_with_backend(
+    backend: SearchInferenceBackend,
+    game: Any,
+    state: dict[str, Any],
+    tracker: HistoryTracker,
+    cfg: SearchConfig,
+    rng: np.random.Generator,
+) -> int:
+    """Zero-torch Belief-Guided Imperfect-Information Search using any inference backend."""
+    gen = belief_is_search_gen(game, state, tracker, cfg, rng)
+    resp: Any = None
+    while True:
+        try:
+            req = gen.send(resp)
+        except StopIteration as stop:
+            return int(stop.value)
+        kind = req[0]
+        if kind == "ROOT":
+            resp = backend.root_policy_and_belief(req[1], req[2])
+        elif kind == "POLICY":
+            resp = backend.rollout_policy_scores(req[1], req[2], req[3], req[4])
+        elif kind == "LEAVES":
+            resp = backend.eval_oracle_leaves(req[1], req[2], req[3])
+        else:
+            raise ValueError(f"Unknown search yield op: {kind}")
