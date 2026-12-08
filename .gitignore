@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+pip-wheel-metadata/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Test & linter caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Training artifacts, logs, and model weights
+checkpoints/
+runs/
+weights/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.tfevents*
+
+# Optional local third-party baselines (not tracked as submodules)
+third_party/fabledan/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
